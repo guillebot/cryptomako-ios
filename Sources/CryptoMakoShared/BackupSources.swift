@@ -13,6 +13,9 @@ public struct BackupSource: Codable, Equatable, Identifiable, Sendable {
     public var addedAt: Date
     /// Security-scoped bookmark for the picked folder (optional for legacy entries).
     public var bookmarkData: Data?
+    /// Last time this source finished a full Backup/Sync with zero failed files
+    /// (Mac #44 parity). `nil` until the first clean run; cancel/fail never stamps.
+    public var lastFullSyncAt: Date?
 
     /// Platforms alias for the vault folder label (Android `displayName`).
     public var displayName: String {
@@ -26,7 +29,8 @@ public struct BackupSource: Codable, Equatable, Identifiable, Sendable {
         vaultFolderName: String? = nil,
         displayName: String? = nil,
         addedAt: Date = Date(),
-        bookmarkData: Data? = nil
+        bookmarkData: Data? = nil,
+        lastFullSyncAt: Date? = nil
     ) {
         self.id = id
         self.path = path
@@ -34,10 +38,11 @@ public struct BackupSource: Codable, Equatable, Identifiable, Sendable {
         self.vaultFolderName = name.isEmpty ? "Backup" : name
         self.addedAt = addedAt
         self.bookmarkData = bookmarkData
+        self.lastFullSyncAt = lastFullSyncAt
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, path, vaultFolderName, addedAt, bookmarkData
+        case id, path, vaultFolderName, addedAt, bookmarkData, lastFullSyncAt
         case displayName
     }
 
@@ -55,6 +60,7 @@ public struct BackupSource: Codable, Equatable, Identifiable, Sendable {
         }
         addedAt = try c.decodeIfPresent(Date.self, forKey: .addedAt) ?? Date()
         bookmarkData = try c.decodeIfPresent(Data.self, forKey: .bookmarkData)
+        lastFullSyncAt = try c.decodeIfPresent(Date.self, forKey: .lastFullSyncAt)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -65,6 +71,7 @@ public struct BackupSource: Codable, Equatable, Identifiable, Sendable {
         try c.encode(vaultFolderName, forKey: .displayName)
         try c.encode(addedAt, forKey: .addedAt)
         try c.encodeIfPresent(bookmarkData, forKey: .bookmarkData)
+        try c.encodeIfPresent(lastFullSyncAt, forKey: .lastFullSyncAt)
     }
 }
 
@@ -127,6 +134,22 @@ public struct BackupSourcesStore: Codable, Equatable, Sendable {
         let warn = BackupPathOverlap.softWarnOnAdd(existing: sources, candidatePath: path)
         sources.append(candidate)
         return (candidate, false, warn)
+    }
+
+    /// Stamp `lastFullSyncAt` for one source after a clean full run. Returns false if unknown id.
+    @discardableResult
+    public mutating func markFullSync(id: String, at date: Date = Date()) -> Bool {
+        guard let index = sources.firstIndex(where: { $0.id == id }) else { return false }
+        sources[index].lastFullSyncAt = date
+        return true
+    }
+
+    /// Source whose (resolved) path matches `path`, if any.
+    public func source(matchingPath path: String) -> BackupSource? {
+        let resolved = (try? BackupPathOverlap.resolve(path)) ?? path
+        return sources.first {
+            ((try? BackupPathOverlap.resolve($0.path)) ?? $0.path) == resolved
+        }
     }
 
     public mutating func removeSource(id: String) {
