@@ -52,14 +52,26 @@ public struct ListedObject: Sendable {
 
 public enum ObjectStoreError: Error, LocalizedError {
     case notFound(String)
+    /// Non-transient transport/config failure (bad URL, TLS, unexpected HTTP 4xx…). Fail closed.
     case transport(String)
+    /// HTTP 401/403 (credentials, SigV4 signature, clock skew, bucket policy). Never retried; fail closed.
+    case accessDenied(String)
+    /// Transient network drop or HTTP 5xx that persisted after the PUT retry budget.
+    /// Safe to isolate to the one file (siblings keep going); next run retries it.
+    case unavailable(String)
 
     public var errorDescription: String? {
         switch self {
         case .notFound(let key):
             return "object not found: \(key)"
-        case .transport(let message):
+        case .transport(let message), .accessDenied(let message), .unavailable(let message):
             return message
         }
+    }
+
+    /// True for HTTP 401/403 (auth/signature) — callers must fail closed.
+    public var isAuthFailure: Bool {
+        if case .accessDenied = self { return true }
+        return false
     }
 }

@@ -432,7 +432,8 @@ final class VaultAppModel: ObservableObject {
             let accessed = rootURL.startAccessingSecurityScopedResource()
             defer { if accessed { rootURL.stopAccessingSecurityScopedResource() } }
             do {
-                try await self.runBackup(from: rootURL)
+                let sourceID = BackupSourcesStore.load().source(matchingPath: rootURL.path)?.id
+                try await self.runBackup(from: rootURL, sourceID: sourceID)
             } catch is CancellationError {
                 await MainActor.run {
                     self.backupActive = false
@@ -478,12 +479,29 @@ final class VaultAppModel: ObservableObject {
         backupTask = Task { [weak self] in
             guard let self else { return }
             do {
+                var failedFiles = 0
+                var failedSources: [String] = []
                 for source in sources {
                     try Task.checkCancellation()
                     let url = try self.resolveSourceURL(source)
                     let accessed = url.startAccessingSecurityScopedResource()
                     defer { if accessed { url.stopAccessingSecurityScopedResource() } }
-                    try await self.runBackup(from: url, folderNameOverride: source.displayName)
+                    let ledger = try await self.runBackup(
+                        from: url,
+                        folderNameOverride: source.displayName,
+                        sourceID: source.id
+                    )
+                    if !ledger.isEmpty {
+                        failedFiles += ledger.failures.count
+                        failedSources.append(source.displayName)
+                    }
+                }
+                if failedFiles > 0, sources.count > 1 {
+                    await MainActor.run {
+                        let msg = "\(self.backupVerb) finished with \(failedFiles) failed file(s) in: \(failedSources.joined(separator: ", ")). Run again to retry them."
+                        self.statusMessage = msg
+                        self.lastError = msg
+                    }
                 }
             } catch is CancellationError {
                 await MainActor.run {
@@ -514,8 +532,17 @@ final class VaultAppModel: ObservableObject {
         return URL(fileURLWithPath: source.path, isDirectory: true)
     }
 
-    private func runBackup(from rootURL: URL, folderNameOverride: String? = nil) async throws {
-        guard let session else { return }
+    /// Backup/Sync one source. Per-file network failures (after S3 PUT retries) are isolated:
+    /// siblings keep uploading and the failures come back in the ledger. Auth / vault / crypto
+    /// errors and cancellation still throw (fail closed). Stamps `lastFullSyncAt` on a clean run.
+    @discardableResult
+    private func runBackup(
+        from rootURL: URL,
+        folderNameOverride: String? = nil,
+        sourceID: String? = nil
+    ) async throws -> BackupPutFailureLedger {
+        var ledger = BackupPutFailureLedger()
+        guard let session else { return ledger }
         let excludes = BackupSyncExcludesStore.load()
         let mode = backupTransferMode
         let folderName: String = {
@@ -571,7 +598,8 @@ final class VaultAppModel: ObservableObject {
         if files.isEmpty && mode == .backup {
             backupActive = false
             statusMessage = "Nothing to back up (all excluded or empty)."
-            return
+            stampFullSync(sourceID: sourceID)
+            return ledger
         }
 
         for (index, entry) in files.enumerated() {
@@ -582,21 +610,28 @@ final class VaultAppModel: ObservableObject {
 
             let parentRel = (entry.relative as NSString).deletingLastPathComponent
             let parentKey = parentRel == "." ? "" : parentRel
-            let parentDirId: String
-            if let cached = dirCache[parentKey] {
-                parentDirId = cached
-            } else {
-                let path = parentKey.isEmpty ? vaultRoot : "\(vaultRoot)/\(parentKey)"
-                parentDirId = try await session.ensureDirectoryPath(path)
-                dirCache[parentKey] = parentDirId
-            }
+            do {
+                let parentDirId: String
+                if let cached = dirCache[parentKey] {
+                    parentDirId = cached
+                } else {
+                    let path = parentKey.isEmpty ? vaultRoot : "\(vaultRoot)/\(parentKey)"
+                    parentDirId = try await session.ensureDirectoryPath(path)
+                    dirCache[parentKey] = parentDirId
+                }
 
-            let name = (entry.relative as NSString).lastPathComponent
-            _ = try await session.createOrOverwriteFile(
-                parentDirId: parentDirId,
-                cleartextName: name,
-                contentsURL: entry.url
-            )
+                let name = (entry.relative as NSString).lastPathComponent
+                _ = try await session.createOrOverwriteFile(
+                    parentDirId: parentDirId,
+                    cleartextName: name,
+                    contentsURL: entry.url
+                )
+                ledger.noteSuccess()
+            } catch {
+                // Network/5xx after S3 retries → record and keep going with siblings.
+                // Auth (401/403, signature), vault crypto/masterkey, cancel → rethrows (fail closed).
+                try ledger.absorb(error, relativePath: entry.relative)
+            }
             backupDone = index + 1
         }
 
@@ -615,12 +650,30 @@ final class VaultAppModel: ObservableObject {
         try await reloadListing()
         await signalFileProviderRefresh()
         backupActive = false
+        let uploaded = backupDone - ledger.failures.count
         if mode == .sync {
-            statusMessage = "Sync done: \(backupDone) file(s), skipped \(backupSkipped), removed \(backupDeleted) vault-only."
+            statusMessage = "Sync done: \(uploaded) file(s), skipped \(backupSkipped), removed \(backupDeleted) vault-only."
         } else {
-            statusMessage = "Backup done: \(backupDone) file(s), skipped \(backupSkipped)."
+            statusMessage = "Backup done: \(uploaded) file(s), skipped \(backupSkipped)."
         }
-        lastError = nil
+        if ledger.isEmpty {
+            lastError = nil
+            stampFullSync(sourceID: sourceID)
+        } else {
+            let summary = ledger.summary()
+            statusMessage += " " + summary
+            lastError = summary
+        }
+        return ledger
+    }
+
+    /// Mac #44 parity: per-source tick after a clean full run (never on cancel/fail/partial).
+    private func stampFullSync(sourceID: String?) {
+        guard let sourceID else { return }
+        var store = BackupSourcesStore.load()
+        guard store.markFullSync(id: sourceID) else { return }
+        try? store.save()
+        backupSources = store.sources
     }
 
     /// Sync-only: walk vault folder tree and delete ciphertext missing from `localFiles`.

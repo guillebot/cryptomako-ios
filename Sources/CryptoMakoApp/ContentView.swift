@@ -239,6 +239,16 @@ struct BrowseView: View {
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
                                     .lineLimit(1)
+                                if let synced = source.lastFullSyncAt {
+                                    Label {
+                                        Text("Last full sync \(synced, format: .relative(presentation: .named))")
+                                    } icon: {
+                                        Image(systemName: "checkmark.circle.fill")
+                                            .foregroundStyle(.green)
+                                    }
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                }
                             }
                             Spacer()
                             Button(role: .destructive) {
