@@ -57,7 +57,7 @@ final class VaultEnumerator: NSObject, NSFileProviderEnumerator {
                 observer.didEnumerate(items)
                 observer.finishEnumerating(upTo: nil)
             } catch {
-                log.error("enumerate failed dirId=\(self.dirId, privacy: .public): \(error.localizedDescription, privacy: .public)")
+                log.error("enumerate failed dirId=\(self.dirId, privacy: .public): \(logErrorCode(error), privacy: .public) \(error.localizedDescription, privacy: .private)")
                 observer.finishEnumeratingWithError(error)
             }
         }
@@ -97,7 +97,7 @@ final class VaultEnumerator: NSObject, NSFileProviderEnumerator {
                 observer.finishEnumeratingChanges(upTo: Self.makeAnchor(), moreComing: false)
             } catch {
                 log.error(
-                    "enumerateChanges failed dirId=\(self.dirId, privacy: .public): \(error.localizedDescription, privacy: .public)"
+                    "enumerateChanges failed dirId=\(self.dirId, privacy: .public): \(logErrorCode(error), privacy: .public) \(error.localizedDescription, privacy: .private)"
                 )
                 observer.finishEnumeratingWithError(error)
             }

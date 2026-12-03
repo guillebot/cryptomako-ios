@@ -11,7 +11,7 @@ extension VaultSession {
         skipExistsCheck: Bool = false
     ) async throws -> VaultNode {
         let name = cleartextName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !name.isEmpty, !name.contains("/") else {
+        guard VaultNameValidator.isValid(name) else {
             throw VaultError.invalidPath(cleartextName)
         }
         if !skipExistsCheck,
@@ -85,7 +85,7 @@ extension VaultSession {
         contentsURL: URL
     ) async throws -> VaultNode {
         let name = cleartextName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !name.isEmpty, !name.contains("/") else {
+        guard VaultNameValidator.isValid(name) else {
             throw VaultError.invalidPath(cleartextName)
         }
 
