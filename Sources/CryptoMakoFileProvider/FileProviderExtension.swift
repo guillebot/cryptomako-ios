@@ -202,7 +202,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
             progress.completedUnitCount = progress.totalUnitCount
         }, onError: { error in
             // Fail closed: never report a local-only success.
-            log.error("createItem failed (no remote commit): \(error.localizedDescription, privacy: .public)")
+            log.error("createItem failed (no remote commit): \(logErrorCode(error), privacy: .public) \(error.localizedDescription, privacy: .private)")
             completionHandler(nil, [], false, error)
         })
     }
@@ -217,13 +217,13 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
         completionHandler: @escaping (NSFileProviderItem?, NSFileProviderItemFields, Bool, Error?) -> Void
     ) -> Progress {
         log.info(
-            "modifyItem name=\(item.filename, privacy: .public) fields=\(String(describing: changedFields), privacy: .public) parent=\(item.parentItemIdentifier.rawValue, privacy: .public)"
+            "modifyItem name=\(item.filename, privacy: .private) fields=\(String(describing: changedFields), privacy: .public) parent=\(item.parentItemIdentifier.rawValue, privacy: .public)"
         )
         // Defensive: even without .allowsTrashing, some paths still reparent to trash.
         // Treat as permanent remote delete (product: fail-closed MinIO delete, no soft trash).
         // Huge folders need runLongDelete heartbeat or Finder aborts with -36.
         if changedFields.contains(.parentItemIdentifier), Self.isTrashIdentifier(item.parentItemIdentifier) {
-            log.info("trash via modifyItem name=\(item.filename, privacy: .public) id=\(item.itemIdentifier.rawValue, privacy: .public)")
+            log.info("trash via modifyItem name=\(item.filename, privacy: .private) id=\(item.itemIdentifier.rawValue, privacy: .public)")
             return runLongDelete(label: "Deleting \(item.filename) from CryptoMako vault") { [index] progress in
                 let session = try await index.session()
                 guard let parsed = ItemID.parse(item.itemIdentifier) else {
@@ -238,7 +238,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
                 await index.invalidateListing()
                 completionHandler(nil, [], false, nil)
             } onError: { error in
-                log.error("trash delete failed: \(error.localizedDescription, privacy: .public)")
+                log.error("trash delete failed: \(logErrorCode(error), privacy: .public) \(error.localizedDescription, privacy: .private)")
                 completionHandler(nil, [], false, error)
             }
         }
@@ -273,7 +273,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
             // Rename / move not implemented — fail closed (never pretend success).
             if changedFields.contains(.filename) || changedFields.contains(.parentItemIdentifier) {
                 log.error(
-                    "modifyItem unsupported fields: \(String(describing: changedFields), privacy: .public) parent=\(item.parentItemIdentifier.rawValue, privacy: .public) name=\(item.filename, privacy: .public)"
+                    "modifyItem unsupported fields: \(String(describing: changedFields), privacy: .public) parent=\(item.parentItemIdentifier.rawValue, privacy: .public) name=\(item.filename, privacy: .private)"
                 )
                 throw NSError(
                     domain: NSCocoaErrorDomain,
@@ -285,7 +285,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
             completionHandler(item, [], false, nil)
             progress.completedUnitCount = progress.totalUnitCount
         }, onError: { error in
-            log.error("modifyItem failed (no remote commit): \(error.localizedDescription, privacy: .public)")
+            log.error("modifyItem failed (no remote commit): \(logErrorCode(error), privacy: .public) \(error.localizedDescription, privacy: .private)")
             completionHandler(nil, [], false, error)
         })
     }
@@ -314,7 +314,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
             await index.invalidateListing()
             completionHandler(nil)
         } onError: { error in
-            log.error("deleteItem failed: \(error.localizedDescription, privacy: .public)")
+            log.error("deleteItem failed: \(logErrorCode(error), privacy: .public) \(error.localizedDescription, privacy: .private)")
             completionHandler(error)
         }
     }

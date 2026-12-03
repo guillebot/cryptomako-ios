@@ -109,6 +109,9 @@ public final class VaultSession: @unchecked Sendable {
             throw VaultError.missingMasterkey
         }
 
+        // Cap scrypt cost before cryptolib touches it (tampered masterkey → OOM).
+        try MasterkeyScryptLimits.validate(masterkeyFileData: masterData)
+
         let masterkey: Masterkey
         do {
             let file = try MasterkeyFile.withContentFromData(data: masterData)
@@ -170,7 +173,7 @@ public final class VaultSession: @unchecked Sendable {
             let cipherBare = String(name.dropLast(4))
             guard let clear = try? withCryptor({
                 try cryptor.decryptFileName(cipherBare, dirId: Data(dirId.utf8))
-            }) else { continue }
+            }), VaultNameValidator.isValid(clear) else { continue }
             names.insert(clear)
         }
         // Shortened files live under `.c9s/` prefixes; one name.c9s GET each.
@@ -188,7 +191,7 @@ public final class VaultSession: @unchecked Sendable {
             guard (try? await store.headObject(key: folderPrefix + "contents.c9r")) != nil else { continue }
             guard let clear = try? withCryptor({
                 try cryptor.decryptFileName(cipherBare, dirId: Data(dirId.utf8))
-            }) else { continue }
+            }), VaultNameValidator.isValid(clear) else { continue }
             names.insert(clear)
         }
         return names
@@ -197,7 +200,7 @@ public final class VaultSession: @unchecked Sendable {
     /// O(1) lookup: encrypt expected cipher name and GET `dir.c9r` (no full LIST).
     public func existingDirectoryId(parentDirId: String, cleartextName: String) async throws -> String? {
         let name = cleartextName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !name.isEmpty, !name.contains("/") else { return nil }
+        guard VaultNameValidator.isValid(name) else { return nil }
         let dirMarkerKey: String = try withCryptor {
             let encName = try cryptor.encryptFileName(name, dirId: Data(parentDirId.utf8)) + ".c9r"
             let parentPrefix = try DirLayout.ciphertextDirectoryPrefix(
@@ -369,6 +372,8 @@ public final class VaultSession: @unchecked Sendable {
         } catch {
             return nil
         }
+        // Skip decrypted names that are unsafe as path components.
+        guard VaultNameValidator.isValid(clear) else { return nil }
         return VaultNode(
             cleartextName: clear,
             kind: .file,
@@ -396,6 +401,8 @@ public final class VaultSession: @unchecked Sendable {
         } catch {
             return nil
         }
+        // Skip decrypted names that are unsafe as path components.
+        guard VaultNameValidator.isValid(clear) else { return nil }
         if let dirBytes = try? await store.getObject(key: folderPrefix + "dir.c9r"),
            let childId = String(data: dirBytes, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
         {
@@ -446,6 +453,8 @@ public final class VaultSession: @unchecked Sendable {
         } catch {
             return nil
         }
+        // Skip decrypted names that are unsafe as path components.
+        guard VaultNameValidator.isValid(clear) else { return nil }
         if let dirBytes = try? await store.getObject(key: folderPrefix + "dir.c9r"),
            let childId = String(data: dirBytes, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
         {

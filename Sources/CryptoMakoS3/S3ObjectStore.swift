@@ -98,6 +98,25 @@ public struct PutRetryPolicy: Sendable, Equatable {
 }
 
 public final class S3ObjectStore: ObjectStore {
+    /// `true` only in DEBUG builds: injected test sessions may talk to http://.
+    #if DEBUG
+    public static let allowsInsecureInjectedSession = true
+    #else
+    public static let allowsInsecureInjectedSession = false
+    #endif
+
+    /// Endpoint scheme policy. `https` is always allowed; `http` only for an
+    /// injected session and only when `allowInsecureInjected` (DEBUG) is set.
+    public static func isEndpointAllowed(
+        _ endpoint: URL,
+        sessionInjected: Bool,
+        allowInsecureInjected: Bool = allowsInsecureInjectedSession
+    ) -> Bool {
+        let scheme = endpoint.scheme?.lowercased() ?? ""
+        if scheme == "https" { return true }
+        return scheme == "http" && sessionInjected && allowInsecureInjected
+    }
+
     private let settings: S3Settings
     private let putRetry: PutRetryPolicy
     /// Pool of URLSessions. CFNetwork HTTP/2 multiplexes an entire session onto
@@ -118,15 +137,13 @@ public final class S3ObjectStore: ObjectStore {
         configureSession: ((URLSessionConfiguration) -> Void)? = nil
     ) {
         self.putRetry = putRetry
-        // Product policy: HTTPS/ATS only for real pooled sessions.
-        // Injected sessions (unit tests with MockURLProtocol) may use http://.
-        if session == nil {
-            let scheme = settings.endpoint.scheme?.lowercased() ?? ""
-            precondition(
-                scheme == "https",
-                "CryptoMako iOS requires https:// S3 endpoints (got \(settings.endpoint.absoluteString))"
-            )
-        }
+        // Product policy: HTTPS/ATS only. The http:// exception for injected
+        // sessions (unit tests with MockURLProtocol) exists only in DEBUG builds;
+        // release builds always require https://.
+        precondition(
+            Self.isEndpointAllowed(settings.endpoint, sessionInjected: session != nil),
+            "CryptoMako iOS requires https:// S3 endpoints (got \(settings.endpoint.absoluteString))"
+        )
         self.settings = settings
         if let session {
             self.sessions = [session]

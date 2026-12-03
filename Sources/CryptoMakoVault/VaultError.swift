@@ -7,6 +7,9 @@ public enum VaultError: Error, LocalizedError {
     case unsupportedCipherCombo(String)
     case missingVaultConfig
     case missingMasterkey
+    /// `masterkey.cryptomator` scrypt N/r outside the cross-platform CryptoMako
+    /// limits (N power of two in 2...2^20, r in 1...16). Raised before any scrypt work.
+    case unsupportedScryptParameters(costParam: Int?, blockSize: Int?)
     case invalidJWT
     case pathNotFound(String)
     case notAFile(String)
@@ -28,6 +31,12 @@ public enum VaultError: Error, LocalizedError {
             return "vault.cryptomator is missing"
         case .missingMasterkey:
             return "masterkey.cryptomator is missing"
+        case .unsupportedScryptParameters(let costParam, let blockSize):
+            let n = costParam.map(String.init) ?? "missing"
+            let r = blockSize.map(String.init) ?? "missing"
+            return "masterkey.cryptomator scrypt parameters not supported (N=\(n), r=\(r)); "
+                + "N must be a power of two between 2 and \(MasterkeyScryptLimits.maxCostParam), "
+                + "r between \(MasterkeyScryptLimits.minBlockSize) and \(MasterkeyScryptLimits.maxBlockSize)"
         case .invalidJWT:
             return "unlock failed"
         case .pathNotFound(let path):

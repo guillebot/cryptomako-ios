@@ -10,6 +10,14 @@ import OSLog
 /// why an unlock failed, since every failure has to surface as `notAuthenticated`.
 let log = Logger(subsystem: "net.gschimmel.cryptomako.ios", category: "fileprovider")
 
+/// Opaque error code for `.public` log fields. Error *descriptions* may embed
+/// cleartext vault names/paths (e.g. `VaultError.alreadyExists`), so those are
+/// always logged `.private`; this domain/code pair is safe to keep public.
+func logErrorCode(_ error: Error) -> String {
+    let ns = error as NSError
+    return "[\(ns.domain)#\(ns.code)]"
+}
+
 /// Owns the unlocked `VaultSession` and a `DirectoryIndex`.
 actor VaultIndex {
     private var cachedSession: VaultSession?
