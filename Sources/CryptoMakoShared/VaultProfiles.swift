@@ -21,6 +21,8 @@ public struct VaultProfile: Codable, Equatable, Identifiable, Sendable {
     /// True only for the vault migrated from the single-vault settings.
     public var usesLegacyStorage: Bool
     public var addedAt: Date
+    /// Keys from a newer build, kept so saving here doesn't drop them.
+    public var extraFields: [String: JSONValue] = [:]
 
     public init(
         id: String = UUID().uuidString,
@@ -73,6 +75,8 @@ public struct VaultProfilesStore: Codable, Equatable, Sendable {
 
     public var version: Int
     public var profiles: [VaultProfile]
+    /// Top-level keys from a newer build, kept on save.
+    public var extraFields: [String: JSONValue] = [:]
 
     public init(version: Int = VaultProfilesStore.currentVersion, profiles: [VaultProfile] = []) {
         self.version = version
@@ -259,7 +263,17 @@ extension JSONEncoder {
 extension JSONDecoder {
     static var vaultProfiles: JSONDecoder {
         let d = JSONDecoder()
-        d.dateDecodingStrategy = .iso8601
+        // ISO 8601 with or without fractional seconds (other builds may write either).
+        d.dateDecodingStrategy = .custom { decoder in
+            let c = try decoder.singleValueContainer()
+            let text = try c.decode(String.self)
+            let plain = ISO8601DateFormatter()
+            if let date = plain.date(from: text) { return date }
+            let fractional = ISO8601DateFormatter()
+            fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+            if let date = fractional.date(from: text) { return date }
+            throw DecodingError.dataCorruptedError(in: c, debugDescription: "not an ISO 8601 date: \(text)")
+        }
         return d
     }
 }
@@ -388,3 +402,111 @@ public enum BackupDestinations {
     }
 }
 
+
+
+// MARK: - Tolerant vaults.json coding
+
+/// Any JSON value, so keys this build doesn't know (written by a newer build) survive a save.
+public enum JSONValue: Codable, Equatable, Sendable {
+    case string(String), number(Double), bool(Bool), object([String: JSONValue]), array([JSONValue]), null
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.singleValueContainer()
+        if c.decodeNil() { self = .null }
+        else if let b = try? c.decode(Bool.self) { self = .bool(b) }
+        else if let n = try? c.decode(Double.self) { self = .number(n) }
+        else if let s = try? c.decode(String.self) { self = .string(s) }
+        else if let a = try? c.decode([JSONValue].self) { self = .array(a) }
+        else { self = .object(try c.decode([String: JSONValue].self)) }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        switch self {
+        case .string(let s): try c.encode(s)
+        case .number(let n): try c.encode(n)
+        case .bool(let b): try c.encode(b)
+        case .object(let o): try c.encode(o)
+        case .array(let a): try c.encode(a)
+        case .null: try c.encodeNil()
+        }
+    }
+}
+
+struct AnyCodingKey: CodingKey {
+    var stringValue: String
+    var intValue: Int? { nil }
+    init(_ s: String) { stringValue = s }
+    init?(stringValue: String) { self.stringValue = stringValue }
+    init?(intValue: Int) { nil }
+}
+
+private func unknownFields(in decoder: Decoder, known: Set<String>) throws -> [String: JSONValue] {
+    let c = try decoder.container(keyedBy: AnyCodingKey.self)
+    var out: [String: JSONValue] = [:]
+    for key in c.allKeys where !known.contains(key.stringValue) {
+        out[key.stringValue] = try? c.decode(JSONValue.self, forKey: key)
+    }
+    return out
+}
+
+private func encodeUnknown(_ extra: [String: JSONValue], to encoder: Encoder, known: Set<String>) throws {
+    guard !extra.isEmpty else { return }
+    var c = encoder.container(keyedBy: AnyCodingKey.self)
+    for (k, v) in extra where !known.contains(k) {
+        try c.encode(v, forKey: AnyCodingKey(k))
+    }
+}
+
+extension VaultProfile {
+    enum CodingKeys: String, CodingKey, CaseIterable {
+        case id, name, settings, domainIdentifier, usesLegacyStorage, addedAt
+    }
+    static let knownKeys = Set(CodingKeys.allCases.map(\.rawValue))
+
+    /// Only id and name are required; everything else falls back to a safe default.
+    /// Dates with or without fractional seconds are accepted (see JSONDecoder.vaultProfiles).
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        settings = try c.decodeIfPresent(VaultSettings.self, forKey: .settings) ?? VaultSettings()
+        domainIdentifier = try c.decodeIfPresent(String.self, forKey: .domainIdentifier)
+        usesLegacyStorage = try c.decodeIfPresent(Bool.self, forKey: .usesLegacyStorage) ?? false
+        let added = (try? c.decodeIfPresent(Date.self, forKey: .addedAt)) ?? nil
+        addedAt = Date(timeIntervalSince1970: (added ?? Date(timeIntervalSince1970: 0)).timeIntervalSince1970.rounded(.down))
+        extraFields = try unknownFields(in: decoder, known: Self.knownKeys)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        try encodeUnknown(extraFields, to: encoder, known: Self.knownKeys)
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(name, forKey: .name)
+        try c.encode(settings, forKey: .settings)
+        try c.encodeIfPresent(domainIdentifier, forKey: .domainIdentifier)
+        try c.encode(usesLegacyStorage, forKey: .usesLegacyStorage)
+        try c.encode(addedAt, forKey: .addedAt)
+    }
+}
+
+extension VaultProfilesStore {
+    enum CodingKeys: String, CodingKey, CaseIterable {
+        case version, profiles
+    }
+    static let knownKeys = Set(CodingKeys.allCases.map(\.rawValue))
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        version = try c.decodeIfPresent(Int.self, forKey: .version) ?? Self.currentVersion
+        profiles = try c.decodeIfPresent([VaultProfile].self, forKey: .profiles) ?? []
+        extraFields = try unknownFields(in: decoder, known: Self.knownKeys)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        try encodeUnknown(extraFields, to: encoder, known: Self.knownKeys)
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(version, forKey: .version)
+        try c.encode(profiles, forKey: .profiles)
+    }
+}
