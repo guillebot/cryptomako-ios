@@ -3,6 +3,8 @@ import CryptoMakoShared
 import FileProvider
 import Foundation
 import UniformTypeIdentifiers
+import UIKit
+import CryptoMakoS3
 
 /// Replicated File Provider over a Cryptomator format-8 vault on **remote** S3.
 ///
@@ -117,7 +119,10 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
         request: NSFileProviderRequest
     ) throws -> NSFileProviderEnumerator {
         // Required system containers — must not throw (Finder Trash / FPFS sync).
-        if containerItemIdentifier == .trashContainer || containerItemIdentifier == .workingSet {
+        if containerItemIdentifier == .workingSet {
+            return WorkingSetEnumerator(index: index)
+        }
+        if containerItemIdentifier == .trashContainer {
             return EmptyVaultEnumerator()
         }
         switch ItemID.parse(containerItemIdentifier) {
@@ -155,51 +160,74 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
             }
             return 1
         }()
-        return runUpload(byteCount: max(hintedSize, 1), fileName: itemTemplate.filename, body: { [index] progress in
+        return runUpload(byteCount: max(hintedSize, 1), fileName: itemTemplate.filename, body: { [index, domain] progress in
             let session = try await index.session()
             let parentDirId = try Self.parentDirId(from: itemTemplate.parentItemIdentifier)
+            let parentItem = itemTemplate.parentItemIdentifier
             let name = itemTemplate.filename
+            let existing = try await session.nameTaken(name, in: parentDirId)
 
             if itemTemplate.contentType?.conforms(to: .folder) == true {
-                let node = try await session.createDirectory(parentDirId: parentDirId, cleartextName: name)
+                if let existing {
+                    // Re-import after a domain reset: the folder is already there.
+                    if options.contains(.mayAlreadyExist), existing.kind == .directory, let dirId = existing.dirId {
+                        completionHandler(VaultItem.directory(dirId: dirId, parentDirId: parentDirId, name: existing.cleartextName, parentItemIdentifier: parentItem), [], false, nil)
+                        return
+                    }
+                    // Standard Files behavior: the system picks "name 2" and retries.
+                    throw NSFileProviderError(.filenameCollision)
+                }
+                let node: VaultNode
+                do {
+                    node = try await session.createDirectory(parentDirId: parentDirId, cleartextName: name, skipExistsCheck: true)
+                } catch VaultError.alreadyExists {
+                    throw NSFileProviderError(.filenameCollision)
+                }
                 await index.invalidateListing()
-                completionHandler(
-                    VaultItem.directory(
-                        dirId: node.dirId ?? "",
-                        parentDirId: parentDirId,
-                        name: name,
-                        parentItemIdentifier: itemTemplate.parentItemIdentifier
-                    ),
-                    [],
-                    false,
-                    nil
-                )
+                completionHandler(VaultItem.directory(dirId: node.dirId ?? "", parentDirId: parentDirId, name: name, parentItemIdentifier: parentItem), [], false, nil)
                 return
             }
 
-            guard let url else {
-                // Empty file create: write zero bytes remotely.
-                let empty = FileManager.default.temporaryDirectory
-                    .appendingPathComponent("cryptomako-empty-\(UUID().uuidString)")
+            // Zero-byte create when the system gives no contents.
+            let source: URL
+            var cleanup: URL?
+            if let url {
+                source = url
+            } else {
+                let empty = FileManager.default.temporaryDirectory.appendingPathComponent("cryptomako-empty-\(UUID().uuidString)")
                 FileManager.default.createFile(atPath: empty.path, contents: Data(), attributes: nil)
-                defer { try? FileManager.default.removeItem(at: empty) }
-                let node = try await session.createOrOverwriteFile(
-                    parentDirId: parentDirId,
-                    cleartextName: name,
-                    contentsURL: empty
-                )
+                source = empty
+                cleanup = empty
+            }
+            defer { if let cleanup { try? FileManager.default.removeItem(at: cleanup) } }
+
+            if let existing {
+                guard options.contains(.mayAlreadyExist), existing.kind == .file else {
+                    throw NSFileProviderError(.filenameCollision)
+                }
+                // Re-import: same size means same file; otherwise keep both.
+                let localSize = Int64((try? source.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? -1)
+                if let cipher = existing.size, VaultContentSize.cleartext(fromCiphertext: cipher) == localSize {
+                    completionHandler(VaultItem.file(node: existing, parentItemIdentifier: parentItem), [], false, nil)
+                    return
+                }
+                let copy = try await session.saveConflictCopy(parentDirId: parentDirId, originalName: name, contentsURL: source, device: Self.deviceName())
                 await index.invalidateListing()
-                completionHandler(VaultItem.file(node: node, parentItemIdentifier: itemTemplate.parentItemIdentifier), [], false, nil)
+                await Self.signalChanges(domain: domain)
+                completionHandler(VaultItem.file(node: copy, parentItemIdentifier: parentItem), [], false, nil)
                 return
             }
 
-            let node = try await session.createOrOverwriteFile(
-                parentDirId: parentDirId,
-                cleartextName: name,
-                contentsURL: url
-            )
+            let node: VaultNode
+            do {
+                node = try await session.createOrOverwriteFile(parentDirId: parentDirId, cleartextName: name, contentsURL: source, condition: .ifNoneMatch)
+            } catch ObjectStoreError.preconditionFailed {
+                // Another device created the same name first: keep theirs, save ours as a conflict copy.
+                node = try await session.saveConflictCopy(parentDirId: parentDirId, originalName: name, contentsURL: source, device: Self.deviceName())
+                await Self.signalChanges(domain: domain)
+            }
             await index.invalidateListing()
-            completionHandler(VaultItem.file(node: node, parentItemIdentifier: itemTemplate.parentItemIdentifier), [], false, nil)
+            completionHandler(VaultItem.file(node: node, parentItemIdentifier: parentItem), [], false, nil)
             progress.completedUnitCount = progress.totalUnitCount
         }, onError: { error in
             // Fail closed: never report a local-only success.
@@ -251,44 +279,146 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
             }
             return 1
         }()
-        return runUpload(byteCount: max(hintedSize, 1), fileName: item.filename, body: { [index] progress in
+        return runUpload(byteCount: max(hintedSize, 1), fileName: item.filename, body: { [index, domain] progress in
             let session = try await index.session()
             guard let parsed = ItemID.parse(item.itemIdentifier) else {
                 throw NSFileProviderError(.noSuchItem)
             }
+            let wantsMove = changedFields.contains(.filename) || changedFields.contains(.parentItemIdentifier)
+            let newParentDirId = try Self.parentDirId(from: item.parentItemIdentifier)
+            let newName = item.filename
+            let baseETag = Self.eTag(from: version)
 
-            if changedFields.contains(.contents), let newContents {
-                guard case .file(let parentDirId, _) = parsed else {
+            switch parsed {
+            case .root:
+                throw NSFileProviderError(.noSuchItem)
+
+            case .directory(let dirId, let knownParent):
+                let current = try await Self.resolveDirectory(dirId: dirId, knownParent: knownParent, session: session, index: index)
+                guard wantsMove else {
+                    completionHandler(item, [], false, nil)
+                    return
+                }
+                if newParentDirId != current.parentDirId,
+                   try await Self.isSameOrDescendant(newParentDirId, of: dirId, index: index) {
+                    throw NSError(domain: NSCocoaErrorDomain, code: NSFileWriteInvalidFileNameError,
+                                  userInfo: [NSLocalizedDescriptionKey: "A folder can't be moved into itself."])
+                }
+                let moved: VaultNode
+                do {
+                    moved = try await session.moveNode(current, toParentDirId: newParentDirId, newName: newName)
+                } catch VaultError.alreadyExists {
+                    throw NSFileProviderError(.filenameCollision)
+                }
+                await index.invalidateListing()
+                let newItem = VaultItem.directory(dirId: dirId, parentDirId: newParentDirId, name: moved.cleartextName, parentItemIdentifier: item.parentItemIdentifier)
+                if newItem.itemIdentifier != item.itemIdentifier {
+                    // Moved folders get a new identifier; retire the old one so Files doesn't show both.
+                    await index.retire(item.itemIdentifier.rawValue)
+                    await Self.signalChanges(domain: domain)
+                }
+                completionHandler(newItem.withIdentifier(item.itemIdentifier), [], false, nil)
+
+            case .file(let parentDirId, let cipherName):
+                guard let current = try await index.file(parentDirId: parentDirId, cipherName: cipherName) else {
                     throw NSFileProviderError(.noSuchItem)
                 }
-                let node = try await session.createOrOverwriteFile(
-                    parentDirId: parentDirId,
-                    cleartextName: item.filename,
-                    contentsURL: newContents
-                )
+                let contents = changedFields.contains(.contents) ? newContents : nil
+
+                if let contents, !wantsMove {
+                    // Overwrite only the version this edit was based on (If-Match).
+                    let condition: WriteCondition = baseETag.map { .ifMatch($0) } ?? .none
+                    do {
+                        let node = try await session.createOrOverwriteFile(parentDirId: parentDirId, cleartextName: current.cleartextName, contentsURL: contents, condition: condition, replacing: current)
+                        await index.invalidateListing()
+                        completionHandler(VaultItem.file(node: node, parentItemIdentifier: item.parentItemIdentifier), [], false, nil)
+                    } catch ObjectStoreError.preconditionFailed {
+                        // Someone else changed it: never overwrite. Save ours next to it and
+                        // hand the system the server's version, so both show up in Files.
+                        _ = try await session.saveConflictCopy(parentDirId: parentDirId, originalName: current.cleartextName, contentsURL: contents, device: Self.deviceName())
+                        await index.invalidateListing()
+                        let remote = try await index.file(parentDirId: parentDirId, cipherName: cipherName) ?? current
+                        await Self.signalChanges(domain: domain)
+                        completionHandler(VaultItem.file(node: remote, parentItemIdentifier: item.parentItemIdentifier), [], false, nil)
+                    }
+                    return
+                }
+
+                guard wantsMove else {
+                    completionHandler(item, [], false, nil)
+                    return
+                }
+
+                let result: VaultNode
+                if let contents {
+                    // Name and content changed in one edit: write the new content under the
+                    // new name (create-only), then remove the old entry only if nobody else
+                    // changed it. Never leaves two copies of our own edit.
+                    if try await session.nameTaken(newName, in: newParentDirId, excluding: current) != nil {
+                        throw NSFileProviderError(.filenameCollision)
+                    }
+                    do {
+                        result = try await session.createOrOverwriteFile(parentDirId: newParentDirId, cleartextName: newName, contentsURL: contents, condition: .ifNoneMatch)
+                    } catch ObjectStoreError.preconditionFailed {
+                        throw NSFileProviderError(.filenameCollision)
+                    }
+                    do {
+                        try await session.store.verify(baseETag.map { .ifMatch($0) } ?? .none, key: current.ciphertextKey)
+                        try await session.deleteFile(node: current)
+                    } catch ObjectStoreError.preconditionFailed {
+                        // The old one changed elsewhere: it stays as the other device's version.
+                        log.info("modifyItem kept the remotely changed original after rename+edit")
+                    }
+                } else {
+                    do {
+                        result = try await session.moveNode(current, toParentDirId: newParentDirId, newName: newName)
+                    } catch VaultError.alreadyExists {
+                        throw NSFileProviderError(.filenameCollision)
+                    }
+                }
                 await index.invalidateListing()
-                completionHandler(VaultItem.file(node: node), [], false, nil)
-                return
+                // Encrypted names are part of file identifiers: retire the old one.
+                await index.retire(item.itemIdentifier.rawValue)
+                await Self.signalChanges(domain: domain)
+                completionHandler(VaultItem.file(node: result, parentItemIdentifier: item.parentItemIdentifier).withIdentifier(item.itemIdentifier), [], false, nil)
             }
-
-            // Rename / move not implemented — fail closed (never pretend success).
-            if changedFields.contains(.filename) || changedFields.contains(.parentItemIdentifier) {
-                log.error(
-                    "modifyItem unsupported fields: \(String(describing: changedFields), privacy: .public) parent=\(item.parentItemIdentifier.rawValue, privacy: .public) name=\(item.filename, privacy: .private)"
-                )
-                throw NSError(
-                    domain: NSCocoaErrorDomain,
-                    code: NSFeatureUnsupportedError,
-                    userInfo: [NSLocalizedDescriptionKey: "Rename/move not supported yet"]
-                )
-            }
-
-            completionHandler(item, [], false, nil)
             progress.completedUnitCount = progress.totalUnitCount
         }, onError: { error in
             log.error("modifyItem failed (no remote commit): \(logErrorCode(error), privacy: .public) \(error.localizedDescription, privacy: .private)")
             completionHandler(nil, [], false, error)
         })
+    }
+
+    // MARK: - Write helpers
+
+    /// Device display name for conflict copies.
+    static func deviceName() -> String {
+        ConflictName.sanitizeDevice(UIDevice.current.name)
+    }
+
+    /// The ETag a file version was built from (nil when unknown).
+    static func eTag(from version: NSFileProviderItemVersion) -> String? {
+        let text = String(decoding: version.contentVersion, as: UTF8.self)
+        return text.isEmpty || text == "0" || text.hasPrefix("dir-") ? nil : text
+    }
+
+    /// True when candidate is dirId itself or somewhere below it.
+    static func isSameOrDescendant(_ candidate: String, of dirId: String, index: VaultIndex) async throws -> Bool {
+        var current = candidate
+        var hops = 0
+        while !current.isEmpty, hops < 256 {
+            if current == dirId { return true }
+            guard let info = try await index.directoryInfo(dirId: current, hintParent: nil) else { return false }
+            current = info.parentDirId
+            hops += 1
+        }
+        return false
+    }
+
+    /// Ask the system to re-run change enumeration (conflict copies, renames).
+    static func signalChanges(domain: NSFileProviderDomain) async {
+        guard let manager = NSFileProviderManager(for: domain) else { return }
+        try? await manager.signalEnumerator(for: .workingSet)
     }
 
     func deleteItem(
@@ -305,6 +435,16 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
             let session = try await index.session()
             guard let parsed = ItemID.parse(identifier) else {
                 throw NSFileProviderError(.noSuchItem)
+            }
+            // Don't delete a file someone else changed since this device last saw it.
+            if case .file(let parentDirId, let cipherName) = parsed,
+               let base = Self.eTag(from: version),
+               let node = try await index.file(parentDirId: parentDirId, cipherName: cipherName) {
+                do {
+                    try await session.store.verify(.ifMatch(base), key: node.ciphertextKey)
+                } catch ObjectStoreError.preconditionFailed {
+                    throw NSFileProviderError(.deletionRejected)
+                }
             }
             try await Self.remoteDelete(
                 parsed: parsed,

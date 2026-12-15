@@ -114,7 +114,8 @@ final class InteropFixtureTests: XCTestCase {
 
     func testMacOSFinderNameIsKept() throws {
         let p = try decodeSample("macos").profiles[0]
-        XCTAssertEqual(p.extraFields["finderName"], .string("CryptoMako - Home"))
+        XCTAssertEqual(p.finderName, "CryptoMako - Home")
+        XCTAssertEqual(p.filesName, "CryptoMako - Home")
         XCTAssertEqual(p.domainIdentifier, "6B1D7E0A-3C1F-4C55-9B7A-2F0E9D1C4A11",
                        "decodes, but it is not a cryptomako.ios.* domain; iOS never reads desktop vaults.json")
     }

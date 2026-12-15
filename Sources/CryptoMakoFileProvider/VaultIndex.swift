@@ -51,6 +51,40 @@ actor VaultIndex {
         index = nil
     }
 
+
+    // MARK: Change tracking (for enumerateChanges)
+
+    /// Identifiers the system last saw per enumerated directory.
+    private var snapshots: [String: Set<String>] = [:]
+    /// Identifiers retired by renames/moves (encrypted names are part of file ids).
+    private var retired: Set<String> = []
+
+    func retire(_ identifier: String) {
+        retired.insert(identifier)
+    }
+
+    /// Records what a full enumeration returned for dirId.
+    func recordSnapshot(dirId: String, identifiers: Set<String>) {
+        snapshots[dirId] = identifiers
+        retired.subtract(identifiers)
+    }
+
+    /// Records a fresh listing and returns identifiers to report as deleted:
+    /// whatever disappeared from this directory plus retired ids.
+    func takeDeletions(dirId: String, current: Set<String>) -> [String] {
+        let previous = snapshots[dirId] ?? []
+        snapshots[dirId] = current
+        var gone = previous.subtracting(current)
+        gone.formUnion(retired.subtracting(current))
+        retired.removeAll()
+        return Array(gone)
+    }
+
+    /// Directories the system has enumerated in this process (re-checked by the working set).
+    func trackedDirectories(limit: Int = 64) -> [String] {
+        Array(snapshots.keys.prefix(limit))
+    }
+
     func children(of dirId: String) async throws -> [VaultNode] {
         try await directoryIndex().children(of: dirId)
     }
@@ -79,6 +113,12 @@ actor VaultIndex {
     private func resolveVault() throws -> (settings: VaultSettings, passwordAccount: String, secretKeyAccount: String) {
         switch VaultProfilesStore.resolve(domainIdentifier: domainIdentifier) {
         case .profile(let profile):
+            // "Keep in Files after CryptoMako closes" off: only while the app has this
+            // vault unlocked (since the device last started).
+            if !profile.staysInFilesWhenAppCloses, !AppUnlockMarker.isUnlockedInApp(vaultID: profile.id) {
+                log.info("vault requires an unlock in the app first")
+                throw NSFileProviderError(.notAuthenticated)
+            }
             return (profile.settings, profile.passwordAccount, profile.secretKeyAccount)
         case .legacyUnmigrated:
             guard let settings = VaultSettings.load() else {
@@ -88,6 +128,9 @@ actor VaultIndex {
             return (settings, AppIdentifiers.passwordAccount, AppIdentifiers.secretKeyAccount)
         case .orphan:
             log.error("no vault claims domain \(self.domainIdentifier, privacy: .public)")
+            throw NSFileProviderError(.notAuthenticated)
+        case .unreadable:
+            log.error("vaults.json is unreadable; refusing to guess which vault this is")
             throw NSFileProviderError(.notAuthenticated)
         }
     }

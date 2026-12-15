@@ -11,6 +11,7 @@ enum VaultListError: Error, LocalizedError, Equatable {
     case noVaultHere
     case partialVault([String])
     case badName(String)
+    case storeUnreadable
 
     var errorDescription: String? {
         switch self {
@@ -24,6 +25,8 @@ enum VaultListError: Error, LocalizedError, Equatable {
             return "Some vault files exist here but not a complete vault (\(keys.joined(separator: ", "))). CryptoMako won't create or open a vault here. Nothing was changed."
         case .badName(let why):
             return why
+        case .storeUnreadable:
+            return "The vault list can't be read, so CryptoMako won't change it. Use Start Over or restore the file first."
         }
     }
 }
@@ -38,6 +41,8 @@ final class VaultListModel: ObservableObject {
     /// Sources whose destination vault was removed (never run; shown as a warning).
     @Published private(set) var orphanedSources: [BackupSource] = []
     @Published var startupError: String?
+    /// vaults.json exists but can't be read: show recovery, block every write.
+    @Published private(set) var unreadableStore: VaultProfilesStore.UnreadableStoreError?
     /// Vault the Share inbox imports into (the one unlocked or opened last).
     @Published private(set) var activeVaultID: String?
 
@@ -47,17 +52,18 @@ final class VaultListModel: ObservableObject {
         self.storeURL = storeURL
         var loaded = VaultProfilesStore()
         var problem: String?
+        var unreadable: VaultProfilesStore.UnreadableStoreError?
         do {
             let result = try VaultProfilesStore.loadOrMigrate(storeURL: storeURL)
             loaded = result.store
-            if result.outcome == .recoveredFromUnreadableStore {
-                problem = "The vault list was unreadable and was set aside; your original vault was restored from its saved settings."
-            }
+        } catch let error as VaultProfilesStore.UnreadableStoreError {
+            unreadable = error
         } catch {
-            problem = "Could not open the vault list: \(error.localizedDescription)"
+            problem = "Couldn't open the vault list: \(error.localizedDescription)"
         }
         store = loaded
         startupError = problem
+        unreadableStore = unreadable
         // Sources saved by single-vault builds go to vault #1, as before; make that explicit.
         if let first = (loaded.legacyProfile ?? loaded.profiles.first)?.id {
             var sources = BackupSourcesStore.load()
@@ -68,8 +74,41 @@ final class VaultListModel: ObservableObject {
         vaults = loaded.profiles.map { VaultAppModel(profile: $0, list: self) }
         reloadBackupSources()
         _ = ShareInbox.purgeStale()
+        guard unreadable == nil else { return }
         Task { await self.adoptLegacyDomainIfNeeded() }
         Task { await self.unlockOnLaunch() }
+    }
+
+    /// The user chose Start Over after an unreadable vault list: the file stays backed up,
+    /// a new list is created (migrating single-vault settings if there are any).
+    func startOverAfterUnreadableStore() {
+        do {
+            let result = try VaultProfilesStore.startOver(storeURL: storeURL)
+            store = result.store
+            unreadableStore = nil
+            startupError = nil
+            vaults = result.store.profiles.map { VaultAppModel(profile: $0, list: self) }
+            reloadBackupSources()
+            Task { await self.adoptLegacyDomainIfNeeded() }
+        } catch {
+            startupError = "Couldn't start over: \(error.localizedDescription)"
+        }
+    }
+
+    /// Try reading the vault list again (e.g. after restoring the file).
+    func retryUnreadableStore() {
+        do {
+            let result = try VaultProfilesStore.loadOrMigrate(storeURL: storeURL)
+            store = result.store
+            unreadableStore = nil
+            vaults = result.store.profiles.map { VaultAppModel(profile: $0, list: self) }
+            reloadBackupSources()
+            Task { await self.unlockOnLaunch() }
+        } catch let error as VaultProfilesStore.UnreadableStoreError {
+            unreadableStore = error
+        } catch {
+            startupError = "Couldn't open the vault list: \(error.localizedDescription)"
+        }
     }
 
     func vault(id: String?) -> VaultAppModel? {
@@ -89,12 +128,18 @@ final class VaultListModel: ObservableObject {
         store.profiles.filter { $0.id != id }.map(\.name)
     }
 
+    /// Files location names of every other vault (they must be unique in Files).
+    func filesNames(except id: String?) -> [String] {
+        store.profiles.filter { $0.id != id }.map(\.filesName)
+    }
+
     // MARK: Persistence
 
     /// Save one profile into vaults.json. The migrated vault also mirrors its settings
     /// into the legacy settings.json, so an older build (or the extension before the
     /// app relaunches) still finds it.
     func persist(_ profile: VaultProfile) throws {
+        guard unreadableStore == nil else { throw VaultListError.storeUnreadable }
         var next = store
         next.upsert(profile)
         try next.save(to: storeURL)
@@ -132,6 +177,7 @@ final class VaultListModel: ObservableObject {
         password: String,
         create: Bool
     ) async throws -> VaultAppModel {
+        guard unreadableStore == nil else { throw VaultListError.storeUnreadable }
         var settings = rawSettings
         settings.normalizeForSave()
         let name = VaultDisplayName.normalize(rawName)
@@ -188,6 +234,7 @@ final class VaultListModel: ObservableObject {
     /// items, drop it from vaults.json. Never deletes anything in the bucket. Its Backup
     /// sources stay listed with a warning until removed or re-pointed.
     func removeVault(id: String) async throws {
+        guard unreadableStore == nil else { throw VaultListError.storeUnreadable }
         guard let controller = vault(id: id) else { return }
         await controller.forgetLocalState()
         var next = store
@@ -223,6 +270,20 @@ final class VaultListModel: ObservableObject {
     private func unlockOnLaunch() async {
         for vault in vaults where vault.settings.autoReconnect && !vault.password.isEmpty && vault.settings.isComplete {
             await vault.unlock()
+        }
+        // "Keep in Files after CryptoMako closes" off: a fresh launch means locked, so the
+        // Files location goes too (the extension also refuses without an unlock here).
+        for vault in vaults where !vault.profile.staysInFilesWhenAppCloses && !vault.isUnlocked {
+            AppUnlockMarker.clear(vaultID: vault.id)
+            await vault.removeFileProviderDomains()
+        }
+    }
+
+    /// Shared files: each vault imports what was shared to it; files from older builds
+    /// (no vault chosen) go to the vault opened last.
+    func importSharedFiles() async {
+        for vault in vaults where vault.isUnlocked {
+            await vault.importShareInbox(includeUnassigned: vault.id == activeVault?.id)
         }
     }
 

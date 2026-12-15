@@ -4,7 +4,9 @@
 |---|---|---|---|
 | Unit | Tests/CryptoMakoS3Tests, Tests/CryptoMakoVaultTests | yes | SigV4, S3 XML, retry policy, vault crypto/format 8, profiles + migration, explainer, creator, key backup, preferences, excludes |
 | Integration (FakeS3) | Tests/CryptoMakoIntegrationTests/FakeS3IntegrationTests.swift | yes | The real S3ObjectStore + VaultSession over an in-process S3 (URLProtocol): create → unlock → upload/list/overwrite/rename/delete → lock, plus fault injection (5xx, timeouts, 403, truncated bodies/listings, missing bucket, cancellation, read-only keys) |
-| Integration (MinIO) | Tests/CryptoMakoIntegrationTests/MinIOIntegrationTests.swift | skipped unless configured | Same round trip and error explanations against a real S3 server |
+| Unit: write path | Tests/CryptoMakoVaultTests/ConflictMoveTests.swift, UnpaddedNameTests.swift | yes | If-Match / If-None-Match, conflict-copy names, collisions ("name 2.ext"), rename/move of files and folders (marker-only), move-into-itself, shortened names, dirid.c9r forms, unpadded base64url names from Windows and padded/unpadded twins, unlock marker, Files names, per-vault share inbox |
+| Integration (FakeS3): write path | Tests/CryptoMakoIntegrationTests/FakeS3WriteTests.swift + WriteScenarios.swift | yes | Conditional PUTs (incl. servers that ignore or reject the headers), multipart (part retry, abort on failure), server-side copy and its fallback, vault conflict copies and unpadded names over the real S3ObjectStore |
+| Integration (MinIO) | Tests/CryptoMakoIntegrationTests/MinIOIntegrationTests.swift | skipped unless configured | Same round trip and error explanations against a real S3 server, plus the WriteScenarios (conditional writes, 11 MiB multipart, copy, conflicts, unpadded names) |
 | UI smoke / ASC screenshots | Tests/ASCScreenshotUITests | Xcode only | List → Add Vault (local fixtures) → unlock → browse → preview; writes screenshots |
 
 ## Run

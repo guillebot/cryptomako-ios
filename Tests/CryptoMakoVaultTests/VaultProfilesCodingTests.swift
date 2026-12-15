@@ -40,7 +40,8 @@ final class VaultProfilesCodingTests: XCTestCase {
     func testUnknownKeysSurviveSaveAndLoad() throws {
         let json = #"{"version":1,"futureTop":{"x":[1,true,null]},"profiles":[{"id":"a","name":"A","finderName":"CryptoMako - A","addedAt":"2026-12-15T21:00:00Z"}]}"#
         var store = try decode(json)
-        XCTAssertEqual(store.profiles[0].extraFields["finderName"], .string("CryptoMako - A"))
+        XCTAssertEqual(store.profiles[0].finderName, "CryptoMako - A", "finderName is a known field now")
+        store.profiles[0].extraFields["futureProfileKey"] = .bool(true)
         store.profiles[0].name = "Renamed"
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("vp-\(UUID().uuidString)/vaults.json")
         defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
@@ -50,6 +51,7 @@ final class VaultProfilesCodingTests: XCTestCase {
         let profile = (raw?["profiles"] as? [[String: Any]])?.first
         XCTAssertEqual(profile?["finderName"] as? String, "CryptoMako - A")
         XCTAssertEqual(profile?["name"] as? String, "Renamed", "known keys always win over extras")
+        XCTAssertEqual(profile?["futureProfileKey"] as? Bool, true)
         XCTAssertEqual(VaultProfilesStore.load(from: url), store)
     }
 

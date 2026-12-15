@@ -44,7 +44,8 @@ public enum BackupPutFailurePolicy {
 
     private static func classify(_ store: ObjectStoreError) -> Decision {
         switch store {
-        case .unavailable:
+        case .unavailable, .preconditionFailed:
+            // Someone else changed that one file: skip it, keep the run going.
             return .isolate
         case .accessDenied, .transport, .notFound:
             return .failClosed

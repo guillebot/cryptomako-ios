@@ -6,10 +6,30 @@ import XCTest
 final class InMemoryStore: ObjectStore, @unchecked Sendable {
     private let lock = NSLock()
     private var storage: [String: Data]
+    /// Per-key version, so ETags change on every write (needed for If-Match tests).
+    private var versions: [String: Int] = [:]
+    private var counter = 0
+
+    private func eTag(_ key: String) -> String? {
+        lock.withLock { storage[key] == nil ? nil : "v\(versions[key] ?? 0)" }
+    }
+
+    func headObject(key: String) async throws -> ListedObject {
+        guard let data = objects[key] else { throw ObjectStoreError.notFound(key) }
+        return ListedObject(key: key, size: Int64(data.count), eTag: eTag(key))
+    }
 
     var objects: [String: Data] {
         get { lock.lock(); defer { lock.unlock() }; return storage }
-        set { lock.lock(); storage = newValue; lock.unlock() }
+        set {
+            lock.withLock {
+                for (key, data) in newValue where storage[key] != data {
+                    counter += 1
+                    versions[key] = counter
+                }
+                storage = newValue
+            }
+        }
     }
 
     init(objects: [String: Data]) {
@@ -39,19 +59,19 @@ final class InMemoryStore: ObjectStore, @unchecked Sendable {
                 let folder = String(rest[..<slash])
                 prefixes.insert(prefix + folder + "/")
             } else {
-                objects.append(ListedObject(key: key, size: Int64(data.count), eTag: "etag"))
+                objects.append(ListedObject(key: key, size: Int64(data.count), eTag: eTag(key)))
             }
         }
         return PrefixListing(objects: objects, commonPrefixes: prefixes.sorted())
     }
 
     func putObject(key: String, data: Data) async throws {
-        lock.lock(); storage[key] = data; lock.unlock()
+        lock.withLock { counter += 1; versions[key] = counter; storage[key] = data }
     }
 
     func deleteObject(key: String) async throws {
-        lock.lock(); defer { lock.unlock() }
-        guard storage.removeValue(forKey: key) != nil else {
+        let removed = lock.withLock { storage.removeValue(forKey: key) }
+        guard removed != nil else {
             throw ObjectStoreError.notFound(key)
         }
     }
