@@ -147,14 +147,8 @@ public enum VaultCreator {
         // encrypted; for the root the ID is empty, so it is an encrypted empty file.
         let cryptor = Cryptor(masterkey: masterkey, scheme: .sivGcm)
         let rootPrefix = try DirLayout.ciphertextDirectoryPrefix(prefix: location.prefix, cryptor: cryptor, dirId: "")
-        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("cryptomako-create-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: tmp) }
-        let clear = tmp.appendingPathComponent("dirid")
-        let cipher = tmp.appendingPathComponent("dirid.c9r")
-        try Data().write(to: clear)
-        try cryptor.encryptContent(from: clear, to: cipher)
-        let diridData = try Data(contentsOf: cipher)
+        // Root id is "": dirid.c9r is an encrypted empty file (Cryptomator spec).
+        let diridData = try DirIdBackup.encrypt(dirId: "", cryptor: cryptor)
 
         // masterkey first: a crash after it leaves a partial vault that probe()
         // reports (and create refuses), never a vault.cryptomator without a key.

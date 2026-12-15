@@ -71,9 +71,34 @@ final class InteropFixtureTests: XCTestCase {
     func testLinuxVaultDecryptsOnIOS() async throws { try await assertGoldenTree("linux") }
     func testMacOSVaultDecryptsOnIOS() async throws { try await assertGoldenTree("macos") }
     func testIOSVaultDecryptsOnIOS() async throws { try await assertGoldenTree("ios") }
+    /// Windows before 1.2.7 wrote names without base64 "=" padding (main repo fixture).
+    func testUnpaddedNamesVaultDecryptsOnIOS() async throws { try await assertGoldenTree("unpadded-names") }
+
+    /// dirid.c9r forms per platform fixture: the iOS fixture is on spec (encrypted, root
+    /// = encrypted ""); older fixtures may hold plaintext or empty ones, which still read.
+    func testDirIdBackupsReadOnEveryFixture() async throws {
+        for platform in ["linux", "macos", "ios", "unpadded-names"] {
+            let session = try await unlock(platform)
+            var forms: [DirIdBackup.Form] = [try await session.directoryIdBackup(forDirId: "")]
+            for dir in try await session.list(dirId: "") where dir.kind == .directory {
+                forms.append(try await session.directoryIdBackup(forDirId: dir.dirId!))
+            }
+            for form in forms {
+                switch form {
+                case .empty, .plaintext, .encrypted: break
+                default: XCTFail("\(platform): unexpected dirid.c9r form \(form)")
+                }
+            }
+            if platform == "ios" {
+                XCTAssertEqual(forms.first, .encrypted(""), "iOS root dirid.c9r is encrypted empty content")
+                XCTAssertTrue(forms.dropFirst().allSatisfy { if case .encrypted = $0 { return true } else { return false } },
+                              "iOS subfolder dirid.c9r are encrypted: \(forms)")
+            }
+        }
+    }
 
     func testWrongPasswordFailsForEveryPlatformVault() async throws {
-        for platform in ["linux", "macos", "ios"] {
+        for platform in ["linux", "macos", "ios", "unpadded-names"] {
             do {
                 _ = try await unlock(platform, password: "definitely-wrong")
                 XCTFail("\(platform) unlocked with a wrong password")

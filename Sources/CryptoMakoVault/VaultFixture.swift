@@ -45,7 +45,7 @@ public enum VaultFixture {
         let cryptor = Cryptor(masterkey: masterkey, scheme: .sivGcm)
         let rootDir = try directoryURL(vaultRoot: root, cryptor: cryptor, dirId: "")
         try fm.createDirectory(at: rootDir, withIntermediateDirectories: true)
-        try Data().write(to: rootDir.appendingPathComponent("dirid.c9r"))
+        try DirIdBackup.encrypt(dirId: "", cryptor: cryptor).write(to: rootDir.appendingPathComponent("dirid.c9r"))
 
         try putFile(
             cryptor: cryptor,
@@ -137,7 +137,7 @@ public enum VaultFixture {
         try Data(childDirId.utf8).write(to: folder.appendingPathComponent("dir.c9r"))
         let child = try directoryURL(vaultRoot: vaultRoot, cryptor: cryptor, dirId: childDirId)
         try FileManager.default.createDirectory(at: child, withIntermediateDirectories: true)
-        try Data(childDirId.utf8).write(to: child.appendingPathComponent("dirid.c9r"))
+        try DirIdBackup.encrypt(dirId: childDirId, cryptor: cryptor).write(to: child.appendingPathComponent("dirid.c9r"))
     }
 
     private static func putFile(

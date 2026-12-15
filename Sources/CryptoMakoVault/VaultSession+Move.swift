@@ -215,18 +215,10 @@ extension VaultSession {
 // MARK: - dirid.c9r (directory-id backup)
 
 extension VaultSession {
-    public enum DirIdBackupForm: Equatable, Sendable {
-        /// Empty file (older CryptoMako root folders).
-        case empty
-        /// The id as plaintext UTF-8 (CryptoMako subfolders so far).
-        case plaintext(String)
-        /// Encrypted like stock Cryptomator (content-encrypted id).
-        case encrypted(String)
-        case missing
-    }
+    public typealias DirIdBackupForm = DirIdBackup.Form
 
-    /// Reads a folder's dirid.c9r in any of the forms CryptoMako platforms and stock
-    /// Cryptomator write. Normal browsing never needs it; this is for checks and recovery.
+    /// Reads a folder's dirid.c9r in any accepted form (see DirIdBackup). Normal
+    /// browsing never needs it; this is for checks and recovery.
     public func directoryIdBackup(forDirId dirId: String) async throws -> DirIdBackupForm {
         let prefix = try withCryptor {
             try DirLayout.ciphertextDirectoryPrefix(prefix: location.prefix, cryptor: cryptor, dirId: dirId)
@@ -237,19 +229,7 @@ extension VaultSession {
         } catch ObjectStoreError.notFound {
             return .missing
         }
-        if data.isEmpty { return .empty }
-        // A content-encrypted file is at least a 68-byte header; a bare id is shorter.
-        if data.count < 68, let text = String(data: data, encoding: .utf8) {
-            return .plaintext(text.trimmingCharacters(in: .whitespacesAndNewlines))
-        }
-        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("cryptomako-dirid-\(UUID().uuidString)")
-        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: tmp) }
-        let cipher = tmp.appendingPathComponent("dirid.c9r")
-        let clear = tmp.appendingPathComponent("dirid")
-        try data.write(to: cipher)
-        try withCryptor { try cryptor.decryptContent(from: cipher, to: clear) }
-        return .encrypted(String(decoding: try Data(contentsOf: clear), as: UTF8.self))
+        return withCryptor { DirIdBackup.read(data, cryptor: cryptor) }
     }
 }
 
