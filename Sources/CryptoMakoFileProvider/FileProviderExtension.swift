@@ -16,10 +16,11 @@ import UniformTypeIdentifiers
 /// never happen again.
 final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
     private let domain: NSFileProviderDomain
-    private let index = VaultIndex()
+    private let index: VaultIndex
 
     required init(domain: NSFileProviderDomain) {
         self.domain = domain
+        self.index = VaultIndex(domainIdentifier: domain.identifier.rawValue)
         super.init()
     }
 

@@ -1,56 +1,221 @@
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 import CryptoMakoShared
 import CryptoMakoVault
 
 struct ContentView: View {
-    @EnvironmentObject private var model: VaultAppModel
+    @EnvironmentObject private var list: VaultListModel
     @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         NavigationStack {
-            Group {
-                switch model.phase {
-                case .locked, .unlocking, .error:
-                    ConnectionView()
-                case .browsing:
-                    BrowseView()
-                }
-            }
-            .navigationTitle("CryptoMako")
-            .toolbar {
-                if case .browsing = model.phase {
-                    ToolbarItem(placement: .topBarTrailing) {
-                        Button("Lock") { Task { await model.lock() } }
+            VaultListView()
+                .navigationTitle("CryptoMako")
+                .navigationDestination(for: String.self) { id in
+                    if let vault = list.vault(id: id) {
+                        VaultDetailView()
+                            .environmentObject(vault)
+                    } else {
+                        Text("This vault was removed.")
+                            .foregroundStyle(.secondary)
                     }
                 }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active, let vault = list.activeVault, vault.isUnlocked {
+                Task { await vault.importShareInbox() }
             }
-            .sheet(item: Binding(
-                get: { model.previewText.map { PreviewPayload(title: model.previewTitle ?? "File", text: $0) } },
-                set: { if $0 == nil { model.previewText = nil; model.previewTitle = nil } }
-            )) { payload in
-                NavigationStack {
-                    ScrollView {
-                        Text(payload.text)
-                            .font(.system(.body, design: .monospaced))
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding()
+        }
+    }
+}
+
+// MARK: - Vault list
+
+struct VaultListView: View {
+    @EnvironmentObject private var list: VaultListModel
+    @State private var showAddVault = false
+
+    var body: some View {
+        List {
+            if let problem = list.startupError {
+                Section {
+                    Text(problem)
+                        .font(.footnote)
+                        .foregroundStyle(.orange)
+                }
+            }
+            if list.vaults.isEmpty {
+                Section {
+                    Text("No vaults yet. Add an existing Cryptomator vault from an S3 bucket, or create a new one in an empty bucket.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                    Button {
+                        showAddVault = true
+                    } label: {
+                        Label("Add Vault", systemImage: "plus.circle")
                     }
-                    .navigationTitle(payload.title)
-                    .toolbar {
-                        ToolbarItem(placement: .cancellationAction) {
-                            Button("Close") {
-                                model.previewText = nil
-                                model.previewTitle = nil
-                            }
+                }
+            } else {
+                Section("Vaults") {
+                    ForEach(list.vaults) { vault in
+                        NavigationLink(value: vault.id) {
+                            VaultRow(vault: vault)
                         }
                     }
                 }
             }
-            .onChange(of: scenePhase) { _, phase in
-                if phase == .active, model.isUnlocked {
-                    Task { await model.importShareInbox() }
+            if !list.orphanedSources.isEmpty {
+                Section("Backup sources without a vault") {
+                    Text("These folders were backing up into a vault that was removed. They are skipped until you remove them and add the folder again from another vault.")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                    ForEach(list.orphanedSources) { source in
+                        HStack {
+                            Text(source.displayName)
+                            Text("→ removed vault")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button(role: .destructive) {
+                                list.removeOrphanedSource(id: source.id)
+                            } label: {
+                                Image(systemName: "trash")
+                            }
+                            .buttonStyle(.borderless)
+                            .accessibilityLabel("Remove \(source.displayName)")
+                        }
+                    }
                 }
+            }
+            Section("About") {
+                Text("Each vault gets its own Files location after it unlocks. Writes succeed only after the remote upload or delete. Share → CryptoMako imports into the current folder of the vault you opened last.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .toolbar {
+            if list.vaults.count > 1 {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Lock All") {
+                        Task { await list.lockAll() }
+                    }
+                }
+            }
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
+                    showAddVault = true
+                } label: {
+                    Label("Add Vault", systemImage: "plus")
+                }
+            }
+        }
+        .sheet(isPresented: $showAddVault) {
+            AddVaultView()
+        }
+    }
+}
+
+struct VaultRow: View {
+    @ObservedObject var vault: VaultAppModel
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: vault.isUnlocked ? "lock.open.fill" : "lock.fill")
+                .foregroundStyle(vault.isUnlocked ? Color.green : Color.secondary)
+                .frame(width: 22)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(vault.profile.name)
+                    .font(.body)
+                Text(vault.profile.locationSummary)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                if vault.backupActive {
+                    Text("\(vault.backupTransferMode == .sync ? "Syncing" : "Backing up") \(vault.backupDone)/\(vault.backupTotal)")
+                        .font(.caption2)
+                        .foregroundStyle(.blue)
+                } else if case .error = vault.phase {
+                    Text("Unlock failed")
+                        .font(.caption2)
+                        .foregroundStyle(.red)
+                }
+            }
+        }
+        .accessibilityElement(children: .combine)
+    }
+}
+
+// MARK: - One vault
+
+struct VaultDetailView: View {
+    @EnvironmentObject private var model: VaultAppModel
+    @EnvironmentObject private var list: VaultListModel
+    @State private var keyBackupFolder: URL?
+
+    var body: some View {
+        Group {
+            switch model.phase {
+            case .locked, .unlocking, .error:
+                ConnectionView(keyBackupFolder: $keyBackupFolder)
+            case .browsing:
+                BrowseView()
+            }
+        }
+        .navigationTitle(model.profile.name)
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear { list.noteActive(model.id) }
+        .toolbar {
+            if case .browsing = model.phase {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Menu {
+                        Button {
+                            Task { keyBackupFolder = await model.backupVaultKey() }
+                        } label: {
+                            Label("Back Up Vault Key…", systemImage: "key")
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                    }
+                    .accessibilityLabel("More")
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Lock") { Task { await model.lock() } }
+                }
+            }
+        }
+        .sheet(item: Binding(
+            get: { model.previewText.map { PreviewPayload(title: model.previewTitle ?? "File", text: $0) } },
+            set: { if $0 == nil { model.previewText = nil; model.previewTitle = nil } }
+        )) { payload in
+            NavigationStack {
+                ScrollView {
+                    Text(payload.text)
+                        .font(.system(.body, design: .monospaced))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding()
+                }
+                .navigationTitle(payload.title)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("Close") {
+                            model.previewText = nil
+                            model.previewTitle = nil
+                        }
+                    }
+                }
+            }
+        }
+        .sheet(item: Binding(
+            get: { keyBackupFolder.map { ExportItem(url: $0) } },
+            set: { if $0 == nil, let folder = keyBackupFolder { VaultAppModel.discardKeyBackup(folder); keyBackupFolder = nil } }
+        )) { item in
+            KeyBackupExportView(folder: item.url) { saved in
+                model.statusMessage = saved
+                    ? "Vault key saved. " + VaultKeyBackup.explanation
+                    : "Back Up Vault Key cancelled; nothing was saved."
+                VaultAppModel.discardKeyBackup(item.url)
+                keyBackupFolder = nil
             }
         }
     }
@@ -62,8 +227,351 @@ private struct PreviewPayload: Identifiable {
     let text: String
 }
 
+private struct ExportItem: Identifiable {
+    let url: URL
+    var id: String { url.path }
+}
+
+/// Explains the key files, then hands the folder to the system "Save to Files" picker.
+struct KeyBackupExportView: View {
+    let folder: URL
+    let onDone: (Bool) -> Void
+    @State private var showPicker = false
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    Text("CryptoMako copied this vault's masterkey.cryptomator and vault.cryptomator, exactly as stored and never decrypted, into “\(folder.lastPathComponent)”.")
+                    Text(VaultKeyBackup.explanation)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+                Section {
+                    Button {
+                        showPicker = true
+                    } label: {
+                        Label("Save to Files…", systemImage: "square.and.arrow.down")
+                    }
+                }
+            }
+            .navigationTitle("Back Up Vault Key")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { onDone(false) }
+                }
+            }
+            .sheet(isPresented: $showPicker) {
+                ExportPicker(urls: [folder]) { saved in
+                    showPicker = false
+                    if saved { onDone(true) }
+                }
+            }
+        }
+    }
+}
+
+/// UIDocumentPicker in export mode (copies; never moves our temp folder).
+struct ExportPicker: UIViewControllerRepresentable {
+    let urls: [URL]
+    var onFinish: (Bool) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(onFinish: onFinish) }
+
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let picker = UIDocumentPickerViewController(forExporting: urls, asCopy: true)
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ uiViewController: UIDocumentPickerViewController, context: Context) {}
+
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        let onFinish: (Bool) -> Void
+        init(onFinish: @escaping (Bool) -> Void) { self.onFinish = onFinish }
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) { onFinish(true) }
+        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) { onFinish(false) }
+    }
+}
+
+// MARK: - Per-vault options (shown while locked)
+
+struct VaultOptionsSection: View {
+    @EnvironmentObject private var model: VaultAppModel
+    @EnvironmentObject private var list: VaultListModel
+    @Binding var keyBackupFolder: URL?
+    @Environment(\.dismiss) private var dismiss
+    @State private var showRename = false
+    @State private var newName = ""
+    @State private var renameError: String?
+    @State private var confirmRemove = false
+
+    var body: some View {
+        Section {
+            Toggle("Unlock when the app opens", isOn: Binding(
+                get: { model.settings.autoReconnect },
+                set: { model.setUnlockOnLaunch($0) }
+            ))
+            Button {
+                Task { keyBackupFolder = await model.backupVaultKey() }
+            } label: {
+                Label("Back Up Vault Key…", systemImage: "key")
+            }
+            .disabled(model.isBusy)
+            Button {
+                newName = model.profile.name
+                renameError = nil
+                showRename = true
+            } label: {
+                Label("Rename…", systemImage: "pencil")
+            }
+            Button(role: .destructive) {
+                confirmRemove = true
+            } label: {
+                Label("Remove Vault from This Device…", systemImage: "minus.circle")
+            }
+        } header: {
+            Text("Vault")
+        } footer: {
+            Text("Locking removes this vault from the Files app on this device, so iOS deletes its downloaded copies and file list (on Mac this is the “Remove from Mac when locked” option; on iOS it's always on). Unlocking adds it back. Back Up Vault Key copies the two key files without decrypting them and works while locked.")
+        }
+        .alert("Rename Vault", isPresented: $showRename) {
+            TextField("Name", text: $newName)
+            Button("Cancel", role: .cancel) {}
+            Button("Rename") {
+                let name = newName
+                Task {
+                    if let problem = await model.rename(to: name) {
+                        model.statusMessage = "Rename failed: \(problem)"
+                        model.lastError = problem
+                    }
+                }
+            }
+        } message: {
+            Text("Also renames the vault's Files location.")
+        }
+        .confirmationDialog(
+            "Remove “\(model.profile.name)” from this device?",
+            isPresented: $confirmRemove,
+            titleVisibility: .visible
+        ) {
+            Button("Remove Vault", role: .destructive) {
+                let id = model.id
+                Task {
+                    do {
+                        try await list.removeVault(id: id)
+                        dismiss()
+                    } catch {
+                        model.statusMessage = "Remove failed: \(error.localizedDescription)"
+                        model.lastError = error.localizedDescription
+                    }
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("This forgets the connection, the saved secret key and password, and removes its Files location. Nothing in the bucket is deleted; you can add the vault again later.")
+        }
+    }
+}
+
+// MARK: - Add Vault / Create New Vault
+
+struct AddVaultView: View {
+    @EnvironmentObject private var list: VaultListModel
+    @Environment(\.dismiss) private var dismiss
+
+    enum Mode: String, CaseIterable, Identifiable {
+        case open, create
+        var id: String { rawValue }
+    }
+
+    @State private var mode: Mode = .open
+    @State private var settings = VaultSettings()
+    @State private var name = ""
+    @State private var nameEdited = false
+    @State private var secretKey = ""
+    @State private var password = ""
+    @State private var confirm = ""
+    @State private var working = false
+    @State private var error: String?
+
+    private var suggestedName: String {
+        VaultDisplayName.suggested(for: settings, others: list.names(except: nil))
+    }
+
+    private var effectiveName: String {
+        nameEdited && !name.trimmingCharacters(in: .whitespaces).isEmpty ? name : suggestedName
+    }
+
+    private var nameProblem: String? {
+        VaultDisplayName.problem(effectiveName, others: list.names(except: nil))?.description
+    }
+
+    private var passwordProblem: String? {
+        mode == .create ? VaultCreator.passwordProblem(password, confirm: confirm) : nil
+    }
+
+    private var canSubmit: Bool {
+        !working && settings.isComplete && (settings.isLocal || !secretKey.isEmpty)
+            && !password.isEmpty && nameProblem == nil && passwordProblem == nil
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    Picker("Action", selection: $mode) {
+                        Text("Open Existing Vault").tag(Mode.open)
+                        Text("Create New Vault").tag(Mode.create)
+                    }
+                    .pickerStyle(.segmented)
+                    Picker("Storage", selection: $settings.storageMode) {
+                        Text("S3 (HTTPS)").tag(VaultSettings.StorageMode.s3)
+                        Text("Local fixtures").tag(VaultSettings.StorageMode.local)
+                    }
+                    .pickerStyle(.segmented)
+                }
+
+                if settings.isLocal {
+                    Section("Local vault") {
+                        TextField("Absolute path to vault/", text: $settings.localVaultPath)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                    }
+                } else {
+                    S3FieldsSection(settings: $settings, secretKey: $secretKey)
+                }
+
+                Section {
+                    TextField(suggestedName, text: Binding(
+                        get: { nameEdited ? name : "" },
+                        set: { name = $0; nameEdited = true }
+                    ))
+                    .autocorrectionDisabled()
+                    if let nameProblem, nameEdited {
+                        Text(nameProblem).font(.caption).foregroundStyle(.red)
+                    }
+                } header: {
+                    Text("Name")
+                } footer: {
+                    Text("Shown in the vault list and as the vault's Files location.")
+                }
+
+                Section {
+                    SecureField(mode == .create ? "New vault password" : "Vault password", text: $password)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                    if mode == .create {
+                        SecureField("Confirm password", text: $confirm)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        if !password.isEmpty {
+                            let strength = PasswordStrength.evaluate(password)
+                            Text(strength.label)
+                                .font(.caption)
+                                .foregroundStyle(strength >= .fair ? Color.green : Color.orange)
+                        }
+                        if let passwordProblem, !confirm.isEmpty || password.count >= VaultCreator.minimumPasswordLength {
+                            Text(passwordProblem).font(.caption).foregroundStyle(.red)
+                        }
+                    }
+                } header: {
+                    Text("Password")
+                } footer: {
+                    if mode == .create {
+                        Text("The password can't be recovered. If you forget it, the data in the vault is lost. After creating the vault, use Back Up Vault Key. CryptoMako first checks that the access key can write and delete (with a tiny temporary test file) and never overwrites anything already in the bucket.")
+                    }
+                }
+
+                if let error {
+                    Section {
+                        Text(error)
+                            .font(.footnote)
+                            .foregroundStyle(.red)
+                    }
+                }
+            }
+            .navigationTitle("Add Vault")
+            .navigationBarTitleDisplayMode(.inline)
+            .interactiveDismissDisabled(working)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("Cancel") { dismiss() }
+                        .disabled(working)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    if working {
+                        ProgressView()
+                    } else {
+                        Button(mode == .create ? "Create" : "Add") { submit() }
+                            .disabled(!canSubmit)
+                    }
+                }
+            }
+        }
+    }
+
+    private func submit() {
+        working = true
+        error = nil
+        let create = mode == .create
+        let name = effectiveName
+        Task {
+            defer { working = false }
+            do {
+                _ = try await list.addVault(
+                    name: name,
+                    settings: settings,
+                    secretKey: secretKey,
+                    password: password,
+                    create: create
+                )
+                dismiss()
+            } catch {
+                self.error = error.localizedDescription
+            }
+        }
+    }
+}
+
+/// S3 connection fields shared by Add Vault and a locked vault's connection form.
+struct S3FieldsSection: View {
+    @Binding var settings: VaultSettings
+    @Binding var secretKey: String
+
+    var body: some View {
+        Section {
+            TextField("Endpoint https://…", text: $settings.endpoint)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .keyboardType(.URL)
+            TextField("Region", text: $settings.region)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+            TextField("Bucket", text: $settings.bucket)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+            TextField("Prefix (optional)", text: $settings.prefix)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+            TextField("Access key ID", text: $settings.accessKey)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+            SecureField("Secret key", text: $secretKey)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+        } header: {
+            Text("S3 (HTTPS only)")
+        } footer: {
+            Text("Prefix is the folder inside the bucket that holds vault.cryptomator; leave it empty for the bucket root.")
+        }
+    }
+}
+
 struct ConnectionView: View {
     @EnvironmentObject private var model: VaultAppModel
+    @Binding var keyBackupFolder: URL?
 
     private var statusColor: Color {
         if case .error = model.phase { return .red }
@@ -90,27 +598,7 @@ struct ConnectionView: View {
                         .foregroundStyle(.secondary)
                 }
             } else {
-                Section("S3 (HTTPS only)") {
-                    TextField("Endpoint https://…", text: $model.settings.endpoint)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .keyboardType(.URL)
-                    TextField("Region", text: $model.settings.region)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                    TextField("Bucket", text: $model.settings.bucket)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                    TextField("Prefix (optional)", text: $model.settings.prefix)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                    TextField("Access key", text: $model.settings.accessKey)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                    SecureField("Secret key", text: $model.secretKey)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                }
+                S3FieldsSection(settings: $model.settings, secretKey: $model.secretKey)
             }
 
             Section("Vault password") {
@@ -144,11 +632,7 @@ struct ConnectionView: View {
                 }
             }
 
-            Section("About") {
-                Text("Writes succeed only after remote put/delete. Share → CryptoMako imports into the current folder when unlocked. Files location appears after S3 unlock.")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-            }
+            VaultOptionsSection(keyBackupFolder: $keyBackupFolder)
         }
     }
 }
@@ -235,7 +719,7 @@ struct BrowseView: View {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(source.displayName)
                                     .font(.body)
-                                Text(source.path)
+                                Text("\(source.path) → \(model.profile.name)")
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
                                     .lineLimit(1)

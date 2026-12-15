@@ -5,8 +5,10 @@ import CryptoMakoS3
 import CryptoMakoShared
 import CryptoMakoVault
 
+/// One vault's controller: connection, unlock/lock, browsing, transfers and backups.
+/// `VaultListModel` owns one per `VaultProfile` (macOS 1.2.x multi-vault parity).
 @MainActor
-final class VaultAppModel: ObservableObject {
+final class VaultAppModel: ObservableObject, Identifiable {
     enum Phase: Equatable {
         case locked
         case unlocking
@@ -14,6 +16,8 @@ final class VaultAppModel: ObservableObject {
         case error(String)
     }
 
+    /// The vault this controller serves (non-secret; persisted in vaults.json).
+    @Published private(set) var profile: VaultProfile
     @Published var settings: VaultSettings
     @Published var secretKey: String = ""
     @Published var password: String = ""
@@ -34,8 +38,8 @@ final class VaultAppModel: ObservableObject {
     @Published var backupSkipped = 0
     /// Vault ciphertext files removed in Sync mode (always 0 in Backup mode).
     @Published var backupDeleted = 0
-    /// Persisted backup sources (bookmarks + id/displayName).
-    @Published var backupSources: [BackupSource] = BackupSourcesStore.load().sources
+    /// Backup sources whose destination is this vault (kept current by `VaultListModel`).
+    @Published var backupSources: [BackupSource] = []
     /// Soft-warn banner after adding a nested/overlapping source.
     @Published var backupOverlapWarning: String?
     /// Shared prefs transfer mode (key `backupTransferMode`).
@@ -46,6 +50,10 @@ final class VaultAppModel: ObservableObject {
 
     private var session: VaultSession?
     private var registeredDomainID: String?
+    private weak var list: VaultListModel?
+
+    nonisolated var id: String { profileID }
+    private let profileID: String
     private var backupTask: Task<Void, Never>?
 
     var currentDirId: String {
@@ -62,31 +70,93 @@ final class VaultAppModel: ObservableObject {
         return false
     }
 
-    init() {
-        settings = VaultSettings.load() ?? VaultSettings()
-        if let secret = try? CredentialStore.readSharedOrLocal(account: AppIdentifiers.secretKeyAccount) {
+    init(profile: VaultProfile, list: VaultListModel?) {
+        self.profile = profile
+        self.profileID = profile.id
+        self.list = list
+        settings = profile.settings
+        if let secret = try? CredentialStore.readSharedOrLocal(account: profile.secretKeyAccount) {
             secretKey = secret
         }
-        if let pw = try? CredentialStore.readSharedOrLocal(account: AppIdentifiers.passwordAccount) {
+        if let pw = try? CredentialStore.readSharedOrLocal(account: profile.passwordAccount) {
             password = pw
         }
-        _ = ShareInbox.purgeStale()
     }
 
+    /// Persist connection fields (vaults.json) and secrets (Keychain, this vault's accounts).
     func saveConnection() {
         do {
-            try settings.save()
+            settings.normalizeForSave()
+            var updated = profile
+            updated.settings = settings
+            try list?.persist(updated)
+            profile = updated
             if !secretKey.isEmpty {
-                try CredentialStore.saveSharedOrLocal(secretKey, account: AppIdentifiers.secretKeyAccount)
+                try CredentialStore.saveSharedOrLocal(secretKey, account: profile.secretKeyAccount)
             }
             if !password.isEmpty {
-                try CredentialStore.saveSharedOrLocal(password, account: AppIdentifiers.passwordAccount)
+                try CredentialStore.saveSharedOrLocal(password, account: profile.passwordAccount)
             }
             statusMessage = "Connection saved (secrets in Keychain)."
         } catch {
             statusMessage = "Save failed: \(error.localizedDescription)"
             lastError = error.localizedDescription
         }
+    }
+
+    /// Rename (vault list + Files location name). Re-registers the Files location when unlocked.
+    func rename(to rawName: String) async -> String? {
+        let others = list?.names(except: profile.id) ?? []
+        if let problem = VaultDisplayName.problem(rawName, others: others) {
+            return problem.description
+        }
+        var updated = profile
+        updated.name = VaultDisplayName.normalize(rawName)
+        do {
+            try list?.persist(updated)
+        } catch {
+            return error.localizedDescription
+        }
+        profile = updated
+        if isUnlocked {
+            await registerFileProviderDomainIfNeeded()
+        }
+        return nil
+    }
+
+    /// "Unlock when the app opens" (per-vault auto-connect; stored as `autoReconnect`).
+    func setUnlockOnLaunch(_ on: Bool) {
+        settings.autoReconnect = on
+        var updated = profile
+        updated.settings.autoReconnect = on
+        do {
+            try list?.persist(updated)
+            profile = updated
+        } catch {
+            lastError = error.localizedDescription
+            statusMessage = "Save failed: \(error.localizedDescription)"
+        }
+    }
+
+    /// Hand over a session that Add Vault / Create New Vault already unlocked.
+    func adopt(session: VaultSession) async {
+        self.session = session
+        pathStack = []
+        phase = .browsing
+        do {
+            try await reloadListing()
+            statusMessage = "Unlocked (format \(session.config.format))."
+        } catch {
+            statusMessage = S3ErrorExplainer.humanReadable(error, bucket: settings.isLocal ? nil : settings.bucket)
+            lastError = statusMessage
+        }
+        await registerFileProviderDomainIfNeeded()
+    }
+
+    /// Update the profile copy after the list changed it (e.g. domain adoption).
+    func refreshProfile(_ updated: VaultProfile) {
+        guard updated.id == profile.id else { return }
+        profile = updated
     }
 
     func unlock() async {
@@ -96,48 +166,49 @@ final class VaultAppModel: ObservableObject {
         lastError = nil
         do {
             let store = try makeStore()
-            let location: VaultLocation
-            if settings.isLocal {
-                location = .local(prefix: "")
-            } else {
-                guard let endpoint = URL(string: settings.endpoint),
-                      endpoint.scheme?.lowercased() == "https"
-                else {
-                    throw UnlockError.httpsRequired
-                }
-                location = VaultLocation(
-                    endpoint: endpoint,
-                    region: settings.region,
-                    bucket: settings.bucket,
-                    prefix: settings.normalizedPrefix,
-                    accessKey: settings.accessKey
-                )
-            }
+            let location = try makeLocation()
             let session = try await VaultSession.unlock(
                 location: location,
                 passphrase: password,
                 store: store
             )
+            // Duplicate-vault guard: the same vault (same jti) must not be served twice.
+            let domainID = session.config.jti.flatMap { $0.isEmpty ? nil : AppIdentifiers.domainIdentifier(jti: $0) }
+            if let domainID, let other = list?.store.owner(ofDomainIdentifier: domainID, except: profile.id) {
+                throw VaultListError.duplicate(other.name)
+            }
+            if !settings.isLocal, let domainID, profile.domainIdentifier != domainID {
+                var updated = profile
+                updated.domainIdentifier = domainID
+                try list?.persist(updated)
+                profile = updated
+            }
             self.session = session
             pathStack = []
             try await reloadListing()
             saveConnection()
             phase = .browsing
             statusMessage = "Unlocked (format \(session.config.format))."
+            list?.noteActive(profile.id)
             await registerFileProviderDomainIfNeeded()
             _ = ShareInbox.purgeStale()
             await importShareInbox()
         } catch {
             session = nil
             nodes = []
-            phase = .error(error.localizedDescription)
-            statusMessage = error.localizedDescription
-            lastError = error.localizedDescription
+            let message = S3ErrorExplainer.humanReadable(error, bucket: settings.isLocal ? nil : settings.bucket)
+            phase = .error(message)
+            statusMessage = message
+            lastError = message
         }
     }
 
-    /// Product Lock (Platforms): cancel on-device backup first, then unregister the
-    /// Files File Provider domain. Does **not** wipe Keychain passphrase/S3 secret
+    /// Product Lock (Platforms): cancel on-device backup first, then unregister this
+    /// vault's Files File Provider domain (other vaults are untouched). iOS has no
+    /// File Provider "disconnect", so Lock always removes the Files location, which is
+    /// macOS 1.2.3's "Remove from Mac when locked" behaviour: iOS deletes this vault's
+    /// downloaded copies and listing. Files writes upload before they report success,
+    /// so nothing is waiting to upload. Does **not** wipe Keychain passphrase/S3 secret
     /// or VaultSettings (Forget credentials is a separate, deferred control).
     func lock() async {
         // 1) Cancel backup first (Mac PR #5 spirit: sync/cancel before unmount).
@@ -149,7 +220,7 @@ final class VaultAppModel: ObservableObject {
         previewText = nil
         previewTitle = nil
         phase = .locked
-        statusMessage = "Locked. Backup cancelled; Files location unregistering."
+        statusMessage = "Locked. Backup cancelled; Files location removing."
         // 3) Scrub open/preview temps (secrets stay in Keychain).
         Self.scrubOpenTemps()
         // 4) Unregister Files domain and await so Lock is durable before return.
@@ -381,10 +452,11 @@ final class VaultAppModel: ObservableObject {
         let result = store.addSource(
             path: path,
             displayName: rootURL.lastPathComponent,
-            bookmarkData: bookmark
+            bookmarkData: bookmark,
+            destinationVaultID: profile.id
         )
         try? store.save()
-        backupSources = store.sources
+        list?.reloadBackupSources()
         backupOverlapWarning = result.softWarn
         return result.softWarn
     }
@@ -393,7 +465,7 @@ final class VaultAppModel: ObservableObject {
         var store = BackupSourcesStore.load()
         store.removeSource(id: id)
         try? store.save()
-        backupSources = store.sources
+        list?.reloadBackupSources()
         if let msg = BackupPathOverlap.overlapErrorMessage(backupSources) {
             backupOverlapWarning = "Overlap remains: " + msg
         } else {
@@ -432,7 +504,7 @@ final class VaultAppModel: ObservableObject {
             let accessed = rootURL.startAccessingSecurityScopedResource()
             defer { if accessed { rootURL.stopAccessingSecurityScopedResource() } }
             do {
-                let sourceID = BackupSourcesStore.load().source(matchingPath: rootURL.path)?.id
+                let sourceID = BackupSourcesStore.load().source(matchingPath: rootURL.path, destinationVaultID: self.profile.id)?.id
                 try await self.runBackup(from: rootURL, sourceID: sourceID)
             } catch is CancellationError {
                 await MainActor.run {
@@ -673,7 +745,7 @@ final class VaultAppModel: ObservableObject {
         var store = BackupSourcesStore.load()
         guard store.markFullSync(id: sourceID) else { return }
         try? store.save()
-        backupSources = store.sources
+        list?.reloadBackupSources()
     }
 
     /// Sync-only: walk vault folder tree and delete ciphertext missing from `localFiles`.
@@ -718,18 +790,31 @@ final class VaultAppModel: ObservableObject {
 
     // MARK: - File Provider domain (M3)
 
+    private var fileProviderDomain: NSFileProviderDomain? {
+        guard let id = registeredDomainID ?? profile.domainIdentifier else { return nil }
+        return NSFileProviderDomain(
+            identifier: NSFileProviderDomainIdentifier(id),
+            displayName: profile.name
+        )
+    }
+
+    /// One File Provider domain per vault: `cryptomako.ios.<jti>`, named after the vault.
     private func registerFileProviderDomainIfNeeded() async {
         // Files location is for remote S3 vaults; local fixtures stay in-app only.
         guard !settings.isLocal, let jti = session?.config.jti, !jti.isEmpty else { return }
         let id = AppIdentifiers.domainIdentifier(jti: jti)
         let domain = NSFileProviderDomain(
             identifier: NSFileProviderDomainIdentifier(id),
-            displayName: "CryptoMako"
+            displayName: profile.name
         )
         do {
             let existing = (try? await NSFileProviderManager.domains()) ?? []
-            for d in existing where d.identifier.rawValue.hasPrefix("cryptomako.ios.") {
-                try? await NSFileProviderManager.remove(d)
+            let claimed = Set(list?.store.profiles.compactMap(\.domainIdentifier) ?? [])
+            for d in existing where d.identifier.rawValue.hasPrefix(VaultProfilesStore.domainPrefix) {
+                // Re-add our own domain fresh; drop orphans no vault claims. Never touch other vaults.
+                if d.identifier.rawValue == id || !claimed.contains(d.identifier.rawValue) {
+                    try? await NSFileProviderManager.remove(d)
+                }
             }
             try await NSFileProviderManager.add(domain)
             registeredDomainID = id
@@ -740,23 +825,64 @@ final class VaultAppModel: ObservableObject {
         }
     }
 
-    private func removeFileProviderDomains() async {
+    /// Remove only this vault's Files location.
+    func removeFileProviderDomains() async {
+        let mine = Set([registeredDomainID, profile.domainIdentifier].compactMap { $0 })
         let existing = (try? await NSFileProviderManager.domains()) ?? []
-        for d in existing where d.identifier.rawValue.hasPrefix("cryptomako.ios.") {
+        for d in existing where mine.contains(d.identifier.rawValue) {
             try? await NSFileProviderManager.remove(d)
         }
         registeredDomainID = nil
     }
 
     private func signalFileProviderRefresh() async {
-        guard let id = registeredDomainID else { return }
-        let domain = NSFileProviderDomain(
-            identifier: NSFileProviderDomainIdentifier(id),
-            displayName: "CryptoMako"
-        )
+        guard registeredDomainID != nil, let domain = fileProviderDomain else { return }
         guard let manager = NSFileProviderManager(for: domain) else { return }
         try? await manager.signalEnumerator(for: .rootContainer)
         try? await manager.signalEnumerator(for: .workingSet)
+    }
+
+    // MARK: - Back Up Vault Key (macOS 1.1.0 parity)
+
+    /// Copies `masterkey.cryptomator` and `vault.cryptomator` byte for byte into a new
+    /// private temp folder (never decrypted, no password needed) and returns it for the
+    /// export picker. Works locked or unlocked. The caller deletes the folder afterwards.
+    func backupVaultKey() async -> URL? {
+        isBusy = true
+        defer { isBusy = false }
+        do {
+            let store = try makeStore()
+            let location = try makeLocation()
+            let parent = FileManager.default.temporaryDirectory
+                .appendingPathComponent("cryptomako-keybackup-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            let folder = try await VaultKeyBackup.write(store: store, location: location, vaultName: profile.name, into: parent)
+            statusMessage = "Vault key copied. Choose where to save it."
+            lastError = nil
+            return folder
+        } catch {
+            let message = "Back Up Vault Key failed: " + S3ErrorExplainer.humanReadable(error, bucket: settings.isLocal ? nil : settings.bucket)
+            statusMessage = message
+            lastError = message
+            return nil
+        }
+    }
+
+    /// Delete the temp copy once the export picker is done (copied or cancelled).
+    static func discardKeyBackup(_ folder: URL) {
+        try? FileManager.default.removeItem(at: folder.deletingLastPathComponent())
+    }
+
+    /// Forget this vault on this device: lock, remove its Files location and its
+    /// Keychain items. Never touches the bucket.
+    func forgetLocalState() async {
+        await lock()
+        CredentialStore.delete(account: profile.secretKeyAccount)
+        CredentialStore.delete(account: profile.passwordAccount)
+        CredentialStore.delete(account: profile.secretKeyAccount, useAccessGroup: false)
+        CredentialStore.delete(account: profile.passwordAccount, useAccessGroup: false)
+        secretKey = ""
+        password = ""
     }
 
     // MARK: - Internals
@@ -781,6 +907,7 @@ final class VaultAppModel: ObservableObject {
             options: []
         ) else { return }
         for url in items where url.lastPathComponent.hasPrefix("cryptomako-open-")
+            || url.lastPathComponent.hasPrefix("cryptomako-keybackup-")
             || url.lastPathComponent.hasPrefix("cryptomako-enc-")
             || url.lastPathComponent.hasPrefix("cryptomako-") && url.pathExtension == "out"
         {
@@ -788,30 +915,12 @@ final class VaultAppModel: ObservableObject {
         }
     }
 
+    private func makeLocation() throws -> VaultLocation {
+        try VaultListModel.location(for: settings)
+    }
+
     private func makeStore() throws -> any ObjectStore {
-        if settings.isLocal {
-            let path = settings.localVaultPath
-            guard !path.isEmpty else { throw UnlockError.missingLocalPath }
-            return DirectoryObjectStore(root: URL(fileURLWithPath: path))
-        }
-        guard let endpoint = URL(string: settings.endpoint),
-              endpoint.scheme?.lowercased() == "https"
-        else {
-            throw UnlockError.httpsRequired
-        }
-        guard !settings.bucket.isEmpty, !settings.accessKey.isEmpty, !secretKey.isEmpty else {
-            throw UnlockError.incompleteS3
-        }
-        return S3ObjectStore(
-            settings: S3Settings(
-                endpoint: endpoint,
-                region: settings.region.isEmpty ? "us-east-1" : settings.region,
-                bucket: settings.bucket,
-                accessKey: settings.accessKey,
-                secretKey: secretKey,
-                pathStyle: true
-            )
-        )
+        try VaultListModel.store(for: settings, secretKey: secretKey)
     }
 }
 
@@ -825,7 +934,7 @@ enum UnlockError: Error, LocalizedError {
         case .httpsRequired:
             return "S3 endpoint must be https:// (ATS / HTTPS-only)."
         case .incompleteS3:
-            return "Fill endpoint, bucket, access key, and secret key."
+            return "Fill endpoint, bucket, access key ID, and secret key."
         case .missingLocalPath:
             return "Local vault path is empty."
         }
