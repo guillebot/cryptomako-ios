@@ -183,14 +183,14 @@ public final class S3ObjectStore: ObjectStore {
     public func getObject(key: String) async throws -> Data {
         let request = try signedRequest(method: "GET", key: key, query: [])
         let (data, response) = try await send(request, key: key)
-        try check(response, key: key, body: data)
+        try check(response, key: key, body: data, method: "GET")
         return data
     }
 
     public func headObject(key: String) async throws -> ListedObject {
         let request = try signedRequest(method: "HEAD", key: key, query: [])
         let (_, response) = try await send(request, key: key)
-        try check(response, key: key, body: nil)
+        try check(response, key: key, body: nil, method: "HEAD")
         guard let http = response as? HTTPURLResponse else {
             throw ObjectStoreError.transport("HEAD returned a non-HTTP response")
         }
@@ -209,7 +209,7 @@ public final class S3ObjectStore: ObjectStore {
             throw ObjectStoreError.transport(describe(error))
         }
         do {
-            try check(response, key: key, body: nil)
+            try check(response, key: key, body: nil, method: "GET")
         } catch {
             try? FileManager.default.removeItem(at: tempURL)
             throw error
@@ -237,7 +237,7 @@ public final class S3ObjectStore: ObjectStore {
             }
             let request = try signedRequest(method: "GET", key: "", query: query)
             let (data, response) = try await send(request, key: prefix)
-            try check(response, key: prefix, body: data)
+            try check(response, key: prefix, body: data, method: "GET")
 
             let result = try ListObjectsParser.parse(data)
             objects.append(contentsOf: result.listing.objects)
@@ -320,7 +320,7 @@ public final class S3ObjectStore: ObjectStore {
         if let http = response as? HTTPURLResponse, PutRetryPolicy.isRetryableHTTPStatus(http.statusCode) {
             throw RetryableHTTPStatus(status: http.statusCode)
         }
-        try check(response, key: key, body: body)
+        try check(response, key: key, body: body, method: "PUT")
     }
 
     public func putObject(key: String, data: Data) async throws {
@@ -362,7 +362,7 @@ public final class S3ObjectStore: ObjectStore {
     public func deleteObject(key: String) async throws {
         let request = try signedRequest(method: "DELETE", key: key, query: [])
         let (body, response) = try await send(request, key: key)
-        try check(response, key: key, body: body)
+        try check(response, key: key, body: body, method: "DELETE")
     }
 
     // MARK: - Request building
@@ -412,20 +412,34 @@ public final class S3ObjectStore: ObjectStore {
         }
     }
 
-    private func check(_ response: URLResponse, key: String, body: Data?) throws {
+    /// Errors carry the HTTP method plus the parsed S3 Code/Message (never the raw body,
+    /// which may echo request IDs), so `S3ErrorExplainer` can turn them into plain language.
+    /// 401/403 stay `accessDenied` (fail closed, never retried).
+    private func check(_ response: URLResponse, key: String, body: Data?, method: String = "GET") throws {
         guard let http = response as? HTTPURLResponse else { return }
         switch http.statusCode {
         case 200...299:
             return
         case 404:
-            throw ObjectStoreError.notFound(key)
+            // A missing bucket is a configuration error, not a missing object.
+            guard body.flatMap(S3ErrorBody.parse)?.code == "NoSuchBucket" else {
+                throw ObjectStoreError.notFound(key)
+            }
+            throw ObjectStoreError.transport("HTTP 404 for \(key) (\(method))\(Self.errorDetail(body))")
         case 401, 403:
             // Auth / SigV4 signature / clock skew. Fail closed; never retried.
-            // Do not echo response bodies — may contain request IDs / bucket hints; never Authorization.
-            throw ObjectStoreError.accessDenied("access denied for \(key) (HTTP \(http.statusCode))")
+            throw ObjectStoreError.accessDenied("access denied for \(key) (HTTP \(http.statusCode), \(method))\(Self.errorDetail(body))")
         default:
-            throw ObjectStoreError.transport("HTTP \(http.statusCode) for \(key)")
+            throw ObjectStoreError.transport("HTTP \(http.statusCode) for \(key) (\(method))\(Self.errorDetail(body))")
         }
+    }
+
+    /// " Code: Message" from an S3 error document; empty for anything else.
+    static func errorDetail(_ body: Data?) -> String {
+        guard let body, !body.isEmpty, let parsed = S3ErrorBody.parse(body) else { return "" }
+        let summary = parsed.summary
+            .components(separatedBy: .newlines).joined(separator: " ")
+        return summary.isEmpty ? "" : " " + String(summary.prefix(300))
     }
 
     /// Never interpolate the request: it carries the Authorization header.

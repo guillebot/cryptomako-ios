@@ -20,8 +20,14 @@ func logErrorCode(_ error: Error) -> String {
 
 /// Owns the unlocked `VaultSession` and a `DirectoryIndex`.
 actor VaultIndex {
+    /// The File Provider domain this extension instance serves. One domain per vault.
+    private let domainIdentifier: String
     private var cachedSession: VaultSession?
     private var index: DirectoryIndex?
+
+    init(domainIdentifier: String) {
+        self.domainIdentifier = domainIdentifier
+    }
 
     func session() async throws -> VaultSession {
         if let cachedSession {
@@ -67,9 +73,28 @@ actor VaultIndex {
         return rebuilt
     }
 
+    /// Which vault (settings + Keychain accounts) this domain serves. Fails closed when
+    /// `vaults.json` exists but no vault claims the domain, so a stale domain can
+    /// never open another vault with the wrong credentials.
+    private func resolveVault() throws -> (settings: VaultSettings, passwordAccount: String, secretKeyAccount: String) {
+        switch VaultProfilesStore.resolve(domainIdentifier: domainIdentifier) {
+        case .profile(let profile):
+            return (profile.settings, profile.passwordAccount, profile.secretKeyAccount)
+        case .legacyUnmigrated:
+            guard let settings = VaultSettings.load() else {
+                log.error("no settings at \(VaultSettings.cliConfigURL.path, privacy: .public)")
+                throw NSFileProviderError(.notAuthenticated)
+            }
+            return (settings, AppIdentifiers.passwordAccount, AppIdentifiers.secretKeyAccount)
+        case .orphan:
+            log.error("no vault claims domain \(self.domainIdentifier, privacy: .public)")
+            throw NSFileProviderError(.notAuthenticated)
+        }
+    }
+
     /// Reads the passphrase from the Keychain access group shared with the host app.
-    private func vaultPassword() throws -> String {
-        guard let value = try? CredentialStore.readSharedOrLocal(account: AppIdentifiers.passwordAccount),
+    private func vaultPassword(account: String) throws -> String {
+        guard let value = try? CredentialStore.readSharedOrLocal(account: account),
               !value.isEmpty
         else {
             log.error("no vault password available")
@@ -79,11 +104,9 @@ actor VaultIndex {
     }
 
     private func unlock() async throws -> VaultSession {
-        guard let settings = VaultSettings.load() else {
-            log.error("no settings at \(VaultSettings.cliConfigURL.path, privacy: .public)")
-            throw NSFileProviderError(.notAuthenticated)
-        }
-        let password = try vaultPassword()
+        let vault = try resolveVault()
+        let settings = vault.settings
+        let password = try vaultPassword(account: vault.passwordAccount)
 
         // Product File Provider is remote-only. Local mode is for CLI/tests — mounting
         // a local vault would encourage CloudStorage materialization as if it were the vault.
@@ -98,7 +121,7 @@ actor VaultIndex {
         }
         let secretKey: String
         do {
-            secretKey = try CredentialStore.readSharedOrLocal(account: AppIdentifiers.secretKeyAccount)
+            secretKey = try CredentialStore.readSharedOrLocal(account: vault.secretKeyAccount)
         } catch {
             log.error("no S3 secret key available")
             throw NSFileProviderError(.notAuthenticated)
@@ -122,13 +145,13 @@ actor VaultIndex {
             endpoint: endpoint,
             region: settings.region,
             bucket: settings.bucket,
-            prefix: settings.prefix,
+            prefix: settings.normalizedPrefix,
             accessKey: settings.accessKey
         )
         do {
             return try await VaultSession.unlock(location: location, passphrase: password, store: store)
         } catch {
-            log.error("S3 unlock failed: \(error.localizedDescription, privacy: .public)")
+            log.error("S3 unlock failed: \(logErrorCode(error), privacy: .public) \(error.localizedDescription, privacy: .private)")
             throw NSFileProviderError(.notAuthenticated)
         }
     }

@@ -16,6 +16,9 @@ public struct BackupSource: Codable, Equatable, Identifiable, Sendable {
     /// Last time this source finished a full Backup/Sync with zero failed files
     /// (Mac #44 parity). `nil` until the first clean run; cancel/fail never stamps.
     public var lastFullSyncAt: Date?
+    /// Vault this source backs up into (`VaultProfile.id`). nil = sources from
+    /// single-vault builds: they go to vault #1 (see `BackupDestinations`).
+    public var destinationVaultID: String?
 
     /// Platforms alias for the vault folder label (Android `displayName`).
     public var displayName: String {
@@ -30,7 +33,8 @@ public struct BackupSource: Codable, Equatable, Identifiable, Sendable {
         displayName: String? = nil,
         addedAt: Date = Date(),
         bookmarkData: Data? = nil,
-        lastFullSyncAt: Date? = nil
+        lastFullSyncAt: Date? = nil,
+        destinationVaultID: String? = nil
     ) {
         self.id = id
         self.path = path
@@ -39,10 +43,11 @@ public struct BackupSource: Codable, Equatable, Identifiable, Sendable {
         self.addedAt = addedAt
         self.bookmarkData = bookmarkData
         self.lastFullSyncAt = lastFullSyncAt
+        self.destinationVaultID = destinationVaultID
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, path, vaultFolderName, addedAt, bookmarkData, lastFullSyncAt
+        case id, path, vaultFolderName, addedAt, bookmarkData, lastFullSyncAt, destinationVaultID
         case displayName
     }
 
@@ -61,6 +66,7 @@ public struct BackupSource: Codable, Equatable, Identifiable, Sendable {
         addedAt = try c.decodeIfPresent(Date.self, forKey: .addedAt) ?? Date()
         bookmarkData = try c.decodeIfPresent(Data.self, forKey: .bookmarkData)
         lastFullSyncAt = try c.decodeIfPresent(Date.self, forKey: .lastFullSyncAt)
+        destinationVaultID = try c.decodeIfPresent(String.self, forKey: .destinationVaultID)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -72,6 +78,7 @@ public struct BackupSource: Codable, Equatable, Identifiable, Sendable {
         try c.encode(addedAt, forKey: .addedAt)
         try c.encodeIfPresent(bookmarkData, forKey: .bookmarkData)
         try c.encodeIfPresent(lastFullSyncAt, forKey: .lastFullSyncAt)
+        try c.encodeIfPresent(destinationVaultID, forKey: .destinationVaultID)
     }
 }
 
@@ -118,18 +125,22 @@ public struct BackupSourcesStore: Codable, Equatable, Sendable {
     public mutating func addSource(
         path: String,
         displayName: String? = nil,
-        bookmarkData: Data? = nil
+        bookmarkData: Data? = nil,
+        destinationVaultID: String? = nil
     ) -> (source: BackupSource, alreadyListed: Bool, softWarn: String?) {
         let candidateResolved = (try? BackupPathOverlap.resolve(path)) ?? path
+        // The same folder may back up into several vaults: one entry per (folder, vault).
         if let existing = sources.first(where: {
             ((try? BackupPathOverlap.resolve($0.path)) ?? $0.path) == candidateResolved
+                && $0.destinationVaultID == destinationVaultID
         }) {
             return (existing, true, nil)
         }
         let candidate = BackupSource(
             path: path,
             displayName: displayName,
-            bookmarkData: bookmarkData
+            bookmarkData: bookmarkData,
+            destinationVaultID: destinationVaultID
         )
         let warn = BackupPathOverlap.softWarnOnAdd(existing: sources, candidatePath: path)
         sources.append(candidate)
@@ -145,11 +156,24 @@ public struct BackupSourcesStore: Codable, Equatable, Sendable {
     }
 
     /// Source whose (resolved) path matches `path`, if any.
-    public func source(matchingPath path: String) -> BackupSource? {
+    public func source(matchingPath path: String, destinationVaultID: String? = nil) -> BackupSource? {
         let resolved = (try? BackupPathOverlap.resolve(path)) ?? path
         return sources.first {
             ((try? BackupPathOverlap.resolve($0.path)) ?? $0.path) == resolved
+                && (destinationVaultID == nil || $0.destinationVaultID == destinationVaultID)
         }
+    }
+
+    /// Give sources saved by single-vault builds (no destination) an explicit one.
+    /// Returns true when anything changed.
+    @discardableResult
+    public mutating func assignMissingDestinations(to vaultID: String) -> Bool {
+        var changed = false
+        for i in sources.indices where sources[i].destinationVaultID == nil {
+            sources[i].destinationVaultID = vaultID
+            changed = true
+        }
+        return changed
     }
 
     public mutating func removeSource(id: String) {
