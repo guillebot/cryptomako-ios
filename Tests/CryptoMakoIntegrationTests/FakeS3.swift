@@ -33,10 +33,58 @@ final class FakeS3: @unchecked Sendable {
     /// Forces small ListObjectsV2 pages to exercise continuation tokens.
     var pageSize = 1000
     var fault: ((Request) -> Fault?)?
+    /// Per-object ETags (a new one on every write), like real S3.
+    private var etags: [String: String] = [:]
+    private var etagCounter = 0
+    /// Simulates S3-compatibles that silently ignore If-Match / If-None-Match.
+    var ignoresConditionalHeaders = false
+    /// Simulates S3-compatibles that answer the conditional header itself with 501.
+    var rejectsConditionalHeaders = false
+    /// Simulates servers without server-side CopyObject (501 NotImplemented).
+    var copyUnsupported = false
+    /// Multipart uploads in flight: uploadId -> (key, parts by number).
+    private var uploads: [String: (key: String, parts: [Int: Data])] = [:]
+    private(set) var abortedUploads = 0
+    private(set) var completedUploads = 0
+
+    var openUploads: Int {
+        lock.lock(); defer { lock.unlock() }
+        return uploads.count
+    }
+
+    func eTag(_ key: String, bucket: String = "fake-bucket") -> String? {
+        lock.lock(); defer { lock.unlock() }
+        return etags["\(bucket)/\(key)"]
+    }
+
+    private func store(_ data: Data, at full: String) -> String {
+        etagCounter += 1
+        let tag = "v\(etagCounter)"
+        objects[full] = data
+        etags[full] = tag
+        return tag
+    }
+
+    /// nil when the write may go ahead.
+    private func conditionFailure(_ request: URLRequest, full: String) -> (Int, [String: String], Data, URLError.Code?)? {
+        let ifNoneMatch = request.value(forHTTPHeaderField: "If-None-Match")
+        let ifMatch = request.value(forHTTPHeaderField: "If-Match")
+        guard ifNoneMatch != nil || ifMatch != nil else { return nil }
+        if rejectsConditionalHeaders { return Self.error(501, "NotImplemented") }
+        if ignoresConditionalHeaders { return nil }
+        if ifNoneMatch == "*", objects[full] != nil { return Self.error(412, "PreconditionFailed") }
+        if let ifMatch {
+            let want = ifMatch.replacingOccurrences(of: "\"", with: "")
+            guard let have = etags[full], have == want else { return Self.error(412, "PreconditionFailed") }
+        }
+        return nil
+    }
 
     func reset() {
         lock.lock(); defer { lock.unlock() }
         objects = [:]; attempts = [:]; log = []; buckets = ["fake-bucket"]; pageSize = 1000; fault = nil
+        etags = [:]; etagCounter = 0; ignoresConditionalHeaders = false; rejectsConditionalHeaders = false
+        copyUnsupported = false; uploads = [:]; abortedUploads = 0; completedUploads = 0
     }
 
     var keys: [String] {
@@ -51,7 +99,8 @@ final class FakeS3: @unchecked Sendable {
 
     func setObject(_ data: Data?, key: String, bucket: String = "fake-bucket") {
         lock.lock(); defer { lock.unlock() }
-        objects["\(bucket)/\(key)"] = data
+        let full = "\(bucket)/\(key)"
+        if let data { _ = store(data, at: full) } else { objects[full] = nil; etags[full] = nil }
     }
 
     func count(_ method: String) -> Int {
@@ -103,14 +152,49 @@ final class FakeS3: @unchecked Sendable {
         guard buckets.contains(bucket) else { return Self.error(404, "NoSuchBucket") }
         let full = "\(bucket)/\(key)"
         switch method {
+        case "POST" where query["uploads"] != nil:
+            let id = "upload-\(UUID().uuidString)"
+            uploads[id] = (key, [:])
+            let xml = "<InitiateMultipartUploadResult><Bucket>\(bucket)</Bucket><Key>\(Self.esc(key))</Key><UploadId>\(id)</UploadId></InitiateMultipartUploadResult>"
+            return (200, ["Content-Type": "application/xml"], Data(xml.utf8), nil)
+        case "PUT" where query["uploadId"] != nil:
+            guard let id = query["uploadId"], var upload = uploads[id], let n = Int(query["partNumber"] ?? "") else {
+                return Self.error(404, "NoSuchUpload")
+            }
+            upload.parts[n] = body ?? Data()
+            uploads[id] = upload
+            return (200, ["ETag": "\"part-\(n)\""], Data(), nil)
+        case "POST" where query["uploadId"] != nil:
+            guard let id = query["uploadId"], let upload = uploads[id] else { return Self.error(404, "NoSuchUpload") }
+            if let failure = conditionFailure(request, full: full) { return failure }
+            let data = upload.parts.keys.sorted().reduce(into: Data()) { $0.append(upload.parts[$1]!) }
+            uploads[id] = nil
+            completedUploads += 1
+            let tag = store(data, at: full)
+            let xml = "<CompleteMultipartUploadResult><Key>\(Self.esc(key))</Key><ETag>&quot;\(tag)&quot;</ETag></CompleteMultipartUploadResult>"
+            return (200, ["Content-Type": "application/xml"], Data(xml.utf8), nil)
+        case "DELETE" where query["uploadId"] != nil:
+            if let id = query["uploadId"], uploads.removeValue(forKey: id) != nil { abortedUploads += 1 }
+            return (204, [:], Data(), nil)
+        case "PUT" where request.value(forHTTPHeaderField: "x-amz-copy-source") != nil:
+            if copyUnsupported { return Self.error(501, "NotImplemented") }
+            let raw = request.value(forHTTPHeaderField: "x-amz-copy-source") ?? ""
+            let source = (raw.removingPercentEncoding ?? raw).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            guard let data = objects[source] else { return Self.error(404, "NoSuchKey") }
+            if let failure = conditionFailure(request, full: full) { return failure }
+            let tag = store(data, at: full)
+            let xml = "<CopyObjectResult><ETag>&quot;\(tag)&quot;</ETag></CopyObjectResult>"
+            return (200, ["Content-Type": "application/xml"], Data(xml.utf8), nil)
         case "PUT":
-            objects[full] = body ?? Data()
-            return (200, ["ETag": "\"etag\""], Data(), nil)
+            if let failure = conditionFailure(request, full: full) { return failure }
+            let tag = store(body ?? Data(), at: full)
+            return (200, ["ETag": "\"\(tag)\""], Data(), nil)
         case "HEAD":
             guard let data = objects[full] else { return (404, [:], Data(), nil) }
-            return (200, ["Content-Length": String(data.count), "ETag": "\"etag\""], Data(), nil)
+            return (200, ["Content-Length": String(data.count), "ETag": "\"\(etags[full] ?? "etag")\""], Data(), nil)
         case "DELETE":
             objects[full] = nil
+            etags[full] = nil
             return (204, [:], Data(), nil)
         case "GET" where key.isEmpty && query["list-type"] == "2":
             var data = list(bucket: bucket, prefix: query["prefix"] ?? "", delimiter: query["delimiter"], token: query["continuation-token"])
@@ -119,7 +203,7 @@ final class FakeS3: @unchecked Sendable {
         case "GET":
             guard var data = objects[full] else { return Self.error(404, "NoSuchKey") }
             if let n = truncateTo { data = data.prefix(n) }
-            return (200, ["ETag": "\"etag\""], data, nil)
+            return (200, ["ETag": "\"\(etags[full] ?? "etag")\""], data, nil)
         default:
             return Self.error(405, "MethodNotAllowed")
         }
@@ -148,7 +232,7 @@ final class FakeS3: @unchecked Sendable {
         for (name, isPrefix, size) in page {
             xml += isPrefix
                 ? "<CommonPrefixes><Prefix>\(Self.esc(name))</Prefix></CommonPrefixes>"
-                : "<Contents><Key>\(Self.esc(name))</Key><Size>\(size)</Size><ETag>&quot;etag&quot;</ETag></Contents>"
+                : "<Contents><Key>\(Self.esc(name))</Key><Size>\(size)</Size><ETag>&quot;\(etags["\(bucket)/\(name)"] ?? "etag")&quot;</ETag></Contents>"
         }
         xml += "</ListBucketResult>"
         return Data(xml.utf8)

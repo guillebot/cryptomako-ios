@@ -23,8 +23,8 @@ struct ContentView: View {
                 }
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .active, let vault = list.activeVault, vault.isUnlocked {
-                Task { await vault.importShareInbox() }
+            if phase == .active {
+                Task { await list.importSharedFiles() }
             }
         }
     }
@@ -35,9 +35,22 @@ struct ContentView: View {
 struct VaultListView: View {
     @EnvironmentObject private var list: VaultListModel
     @State private var showAddVault = false
+    @State private var confirmStartOver = false
 
     var body: some View {
         List {
+            if let unreadable = list.unreadableStore {
+                Section {
+                    Text(unreadable.localizedDescription)
+                        .font(.footnote)
+                    Button("Try Again") { list.retryUnreadableStore() }
+                    Button("Start Over…", role: .destructive) { confirmStartOver = true }
+                } header: {
+                    Text("Vault List Can't Be Read")
+                } footer: {
+                    Text("Start Over keeps the copy and creates a new, empty vault list. You can then add your vaults again; nothing in the buckets changes.")
+                }
+            }
             if let problem = list.startupError {
                 Section {
                     Text(problem)
@@ -45,7 +58,7 @@ struct VaultListView: View {
                         .foregroundStyle(.orange)
                 }
             }
-            if list.vaults.isEmpty {
+            if list.vaults.isEmpty && list.unreadableStore == nil {
                 Section {
                     Text("No vaults yet. Add an existing Cryptomator vault from an S3 bucket, or create a new one in an empty bucket.")
                         .font(.footnote)
@@ -89,7 +102,7 @@ struct VaultListView: View {
                 }
             }
             Section("About") {
-                Text("Each vault gets its own Files location after it unlocks. Writes succeed only after the remote upload or delete. Share → CryptoMako imports into the current folder of the vault you opened last.")
+                Text("Each vault appears in the Files app after it unlocks. A change counts as saved only once it's stored in the bucket. When you share files to CryptoMako, you choose the vault they go to.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
@@ -108,10 +121,17 @@ struct VaultListView: View {
                 } label: {
                     Label("Add Vault", systemImage: "plus")
                 }
+                .disabled(list.unreadableStore != nil)
             }
         }
         .sheet(isPresented: $showAddVault) {
             AddVaultView()
+        }
+        .confirmationDialog("Start over with a new vault list?", isPresented: $confirmStartOver, titleVisibility: .visible) {
+            Button("Start Over", role: .destructive) { list.startOverAfterUnreadableStore() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("The unreadable file stays saved as a copy. Vaults you had will need to be added again.")
         }
     }
 }
@@ -132,7 +152,7 @@ struct VaultRow: View {
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                 if vault.backupActive {
-                    Text("\(vault.backupTransferMode == .sync ? "Syncing" : "Backing up") \(vault.backupDone)/\(vault.backupTotal)")
+                    Text("\(vault.backupTransferMode == .sync ? "Syncing" : "Backing up") \(vault.backupDone) of \(vault.backupTotal)")
                         .font(.caption2)
                         .foregroundStyle(.blue)
                 } else if case .error = vault.phase {
@@ -306,6 +326,8 @@ struct VaultOptionsSection: View {
     @State private var newName = ""
     @State private var renameError: String?
     @State private var confirmRemove = false
+    @State private var showFilesName = false
+    @State private var newFilesName = ""
 
     var body: some View {
         Section {
@@ -313,6 +335,20 @@ struct VaultOptionsSection: View {
                 get: { model.settings.autoReconnect },
                 set: { model.setUnlockOnLaunch($0) }
             ))
+            Toggle("Keep in Files after CryptoMako closes", isOn: Binding(
+                get: { model.profile.staysInFilesWhenAppCloses },
+                set: { model.setKeepInFiles($0) }
+            ))
+            Button {
+                newFilesName = model.profile.finderName ?? ""
+                showFilesName = true
+            } label: {
+                LabeledContent {
+                    Text(model.profile.filesName).foregroundStyle(.secondary)
+                } label: {
+                    Label("Name in Files…", systemImage: "folder")
+                }
+            }
             Button {
                 Task { keyBackupFolder = await model.backupVaultKey() }
             } label: {
@@ -334,7 +370,7 @@ struct VaultOptionsSection: View {
         } header: {
             Text("Vault")
         } footer: {
-            Text("Locking removes this vault from the Files app on this device, so iOS deletes its downloaded copies and file list (on Mac this is the “Remove from Mac when locked” option; on iOS it's always on). Unlocking adds it back. Back Up Vault Key copies the two key files without decrypting them and works while locked.")
+            Text("Locking removes this vault from the Files app, and iOS deletes its downloaded copies. Unlocking adds it back. With Keep in Files off, the Files app can open this vault only after you unlock it here since the device last restarted. Back Up Vault Key copies the two key files without decrypting them and works while locked.")
         }
         .alert("Rename Vault", isPresented: $showRename) {
             TextField("Name", text: $newName)
@@ -343,13 +379,28 @@ struct VaultOptionsSection: View {
                 let name = newName
                 Task {
                     if let problem = await model.rename(to: name) {
-                        model.statusMessage = "Rename failed: \(problem)"
+                        model.statusMessage = "Couldn't rename: \(problem)"
                         model.lastError = problem
                     }
                 }
             }
         } message: {
-            Text("Also renames the vault's Files location.")
+            Text(model.profile.finderName == nil ? "The name in Files changes too." : "The name in Files stays “\(model.profile.filesName)”.")
+        }
+        .alert("Name in Files", isPresented: $showFilesName) {
+            TextField(VaultProfile.defaultFilesName(vaultName: model.profile.name, legacy: model.profile.usesLegacyStorage), text: $newFilesName)
+            Button("Cancel", role: .cancel) {}
+            Button("Save") {
+                let name = newFilesName
+                Task {
+                    if let problem = await model.setFilesName(name) {
+                        model.statusMessage = "Couldn't change the name in Files: \(problem)"
+                        model.lastError = problem
+                    }
+                }
+            }
+        } message: {
+            Text("Leave empty for the default. Only the name shown in Files changes.")
         }
         .confirmationDialog(
             "Remove “\(model.profile.name)” from this device?",
@@ -363,7 +414,7 @@ struct VaultOptionsSection: View {
                         try await list.removeVault(id: id)
                         dismiss()
                     } catch {
-                        model.statusMessage = "Remove failed: \(error.localizedDescription)"
+                        model.statusMessage = "Couldn't remove the vault: \(error.localizedDescription)"
                         model.lastError = error.localizedDescription
                     }
                 }
@@ -426,16 +477,18 @@ struct AddVaultView: View {
                         Text("Create New Vault").tag(Mode.create)
                     }
                     .pickerStyle(.segmented)
+                    #if DEBUG
                     Picker("Storage", selection: $settings.storageMode) {
-                        Text("S3 (HTTPS)").tag(VaultSettings.StorageMode.s3)
-                        Text("Local fixtures").tag(VaultSettings.StorageMode.local)
+                        Text("S3").tag(VaultSettings.StorageMode.s3)
+                        Text("Local folder (testing)").tag(VaultSettings.StorageMode.local)
                     }
                     .pickerStyle(.segmented)
+                    #endif
                 }
 
                 if settings.isLocal {
-                    Section("Local vault") {
-                        TextField("Absolute path to vault/", text: $settings.localVaultPath)
+                    Section("Local Vault (Testing)") {
+                        TextField("Path to the vault folder", text: $settings.localVaultPath)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                     }
@@ -542,30 +595,54 @@ struct S3FieldsSection: View {
 
     var body: some View {
         Section {
-            TextField("Endpoint https://…", text: $settings.endpoint)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .keyboardType(.URL)
-            TextField("Region", text: $settings.region)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-            TextField("Bucket", text: $settings.bucket)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-            TextField("Prefix (optional)", text: $settings.prefix)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-            TextField("Access key ID", text: $settings.accessKey)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-            SecureField("Secret key", text: $secretKey)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
+            HintedField(label: "Endpoint URL", prompt: "https://s3.example.com", text: $settings.endpoint,
+                        hint: "Your provider's S3 API address (not its web console), without the bucket name.", keyboard: .URL)
+            HintedField(label: "Region", prompt: "us-east-1", text: $settings.region,
+                        hint: "us-east-1 if your provider doesn't name one (Cloudflare R2: auto).")
+            HintedField(label: "Bucket", prompt: "my-bucket", text: $settings.bucket)
+            HintedField(label: "Prefix (optional folder inside the bucket)", prompt: "Leave empty for the bucket root", text: $settings.prefix)
+            HintedField(label: "Access key ID", prompt: "AKIA…", text: $settings.accessKey)
+            HintedField(label: "Secret access key", prompt: "Required", text: $secretKey,
+                        hint: "Shown once when the access key was created.", secure: true)
         } header: {
-            Text("S3 (HTTPS only)")
+            Text("S3 Connection")
         } footer: {
-            Text("Prefix is the folder inside the bucket that holds vault.cryptomator; leave it empty for the bucket root.")
+            Text("The endpoint URL must start with https://. The prefix is the folder that holds vault.cryptomator.")
         }
+    }
+}
+
+/// A labeled form field with an optional hint under it (macOS 1.2.6 labels).
+struct HintedField: View {
+    let label: String
+    let prompt: String
+    @Binding var text: String
+    var hint: String? = nil
+    var secure = false
+    var keyboard: UIKeyboardType = .default
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(label)
+                .font(.subheadline.weight(.medium))
+            Group {
+                if secure {
+                    SecureField(prompt, text: $text)
+                } else {
+                    TextField(prompt, text: $text)
+                        .keyboardType(keyboard)
+                }
+            }
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled()
+            .accessibilityLabel(label)
+            if let hint {
+                Text(hint)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(.vertical, 2)
     }
 }
 
@@ -580,28 +657,32 @@ struct ConnectionView: View {
 
     var body: some View {
         Form {
+            #if DEBUG
             Section("Storage") {
                 Picker("Mode", selection: $model.settings.storageMode) {
-                    Text("S3 (HTTPS)").tag(VaultSettings.StorageMode.s3)
-                    Text("Local fixtures").tag(VaultSettings.StorageMode.local)
+                    Text("S3").tag(VaultSettings.StorageMode.s3)
+                    Text("Local folder (testing)").tag(VaultSettings.StorageMode.local)
                 }
                 .pickerStyle(.segmented)
             }
+            #endif
 
             if model.settings.isLocal {
-                Section("Local vault") {
-                    TextField("Absolute path to vault/", text: $model.settings.localVaultPath)
+                Section("Local Vault (Testing)") {
+                    TextField("Path to the vault folder", text: $model.settings.localVaultPath)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
-                    Text("Simulator: point at this clone’s fixtures/vault. Writes mutate that tree.")
+                    #if DEBUG
+                    Text("Testing only: a vault folder on this device, e.g. the repo's fixtures/vault in Simulator. Changes are written to it.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
+                    #endif
                 }
             } else {
                 S3FieldsSection(settings: $model.settings, secretKey: $model.secretKey)
             }
 
-            Section("Vault password") {
+            Section("Vault Password") {
                 SecureField("Password", text: $model.password)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
@@ -619,7 +700,7 @@ struct ConnectionView: View {
                 }
                 .disabled(model.phase == .unlocking || model.password.isEmpty)
 
-                Button("Save connection") {
+                Button("Save Connection") {
                     model.saveConnection()
                 }
             }
@@ -691,18 +772,18 @@ struct BrowseView: View {
                     get: { model.backupTransferMode },
                     set: { model.setBackupTransferMode($0) }
                 )) {
-                    Text("Backup").tag(AppPreferences.BackupTransferMode.backup)
+                    Text("Back Up").tag(AppPreferences.BackupTransferMode.backup)
                     Text("Sync").tag(AppPreferences.BackupTransferMode.sync)
                 }
                 .pickerStyle(.segmented)
                 .disabled(model.backupActive)
 
                 if model.backupTransferMode == .backup {
-                    Text("Backup copies and updates into Backups/<folder>/. It never deletes the on-device source, and it does not remove vault files that are missing locally.")
+                    Text("Back Up copies new and changed files into Backups/<folder>/ in the vault. It never deletes anything on this device or in the vault.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 } else {
-                    Text("Sync copies and updates, then deletes vault ciphertext under Backups/<folder>/ that is missing from the on-device folder. It never deletes the on-device source.")
+                    Text("Sync copies new and changed files, then removes files from Backups/<folder>/ in the vault that are no longer in the folder on this device. It never deletes anything on this device.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -750,7 +831,7 @@ struct BrowseView: View {
                         model.backupAllSources()
                     } label: {
                         Label(
-                            model.backupTransferMode == .sync ? "Sync all sources" : "Backup all sources",
+                            model.backupTransferMode == .sync ? "Sync All Folders" : "Back Up All Folders",
                             systemImage: "arrow.triangle.2.circlepath"
                         )
                     }
@@ -762,8 +843,8 @@ struct BrowseView: View {
                 } label: {
                     Label(
                         model.backupTransferMode == .sync
-                            ? "Sync folder into vault…"
-                            : "Backup folder into vault…",
+                            ? "Sync a Folder…"
+                            : "Back Up a Folder…",
                         systemImage: "externaldrive.badge.plus"
                     )
                 }
@@ -775,29 +856,29 @@ struct BrowseView: View {
                     newFolderName = ""
                     showCreateFolder = true
                 } label: {
-                    Label("New folder", systemImage: "folder.badge.plus")
+                    Label("New Folder", systemImage: "folder.badge.plus")
                 }
                 .disabled(model.isBusy || model.backupActive)
 
                 Button {
                     showFileImporter = true
                 } label: {
-                    Label("Upload files", systemImage: "doc.badge.plus")
+                    Label("Upload Files…", systemImage: "doc.badge.plus")
                 }
                 .disabled(model.isBusy || model.backupActive)
 
                 Button {
-                    Task { await model.importShareInbox() }
+                    Task { await model.importShareInbox(includeUnassigned: true) }
                 } label: {
-                    Label("Import shared inbox", systemImage: "square.and.arrow.down")
+                    Label("Import Shared Files", systemImage: "square.and.arrow.down")
                 }
                 .disabled(model.isBusy || model.backupActive)
             }
 
             if model.backupActive {
-                Section(model.backupTransferMode == .sync ? "Sync" : "Backup") {
+                Section(model.backupTransferMode == .sync ? "Sync" : "Back Up") {
                     ProgressView(value: Double(model.backupDone), total: Double(max(model.backupTotal, 1))) {
-                        Text("\(model.backupDone)/\(model.backupTotal)")
+                        Text("\(model.backupDone) of \(model.backupTotal)")
                     }
                     if !model.backupCurrentName.isEmpty {
                         Text(model.backupCurrentName)
@@ -805,12 +886,17 @@ struct BrowseView: View {
                             .lineLimit(2)
                             .foregroundStyle(.secondary)
                     }
+                    if model.backupUnchanged > 0 {
+                        Text(model.backupUnchanged == 1 ? "1 file unchanged" : "\(model.backupUnchanged) files unchanged")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                     if model.backupTransferMode == .sync && model.backupDeleted > 0 {
-                        Text("Removed \(model.backupDeleted) vault-only file(s)")
+                        Text(model.backupDeleted == 1 ? "Removed 1 file from the vault" : "Removed \(model.backupDeleted) files from the vault")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }
-                    Button(model.backupTransferMode == .sync ? "Cancel sync" : "Cancel backup", role: .destructive) {
+                    Button(model.backupTransferMode == .sync ? "Cancel Sync" : "Cancel Backup", role: .destructive) {
                         model.cancelBackup()
                     }
                 }
@@ -824,7 +910,7 @@ struct BrowseView: View {
                 }
             }
         }
-        .alert("New folder", isPresented: $showCreateFolder) {
+        .alert("New Folder", isPresented: $showCreateFolder) {
             TextField("Name", text: $newFolderName)
             Button("Cancel", role: .cancel) {}
             Button("Create") {
@@ -832,7 +918,7 @@ struct BrowseView: View {
                 Task { await model.createFolder(named: name) }
             }
         } message: {
-            Text("Creates a Cryptomator directory after remote put succeeds.")
+            Text("The folder appears once it's saved to the bucket.")
         }
         .confirmationDialog(
             "Delete \(pendingDelete?.cleartextName ?? "item")?",
@@ -851,8 +937,8 @@ struct BrowseView: View {
         } message: {
             Text(
                 pendingDelete?.kind == .directory
-                    ? "Deletes the folder and its contents from the vault (remote)."
-                    : "Deletes the file from the vault (remote)."
+                    ? "The folder and everything in it are deleted from the vault in the bucket."
+                    : "The file is deleted from the vault in the bucket."
             )
         }
         .fileImporter(
@@ -864,7 +950,7 @@ struct BrowseView: View {
             case .success(let urls):
                 Task { await model.uploadFiles(from: urls) }
             case .failure(let error):
-                model.statusMessage = "File picker failed: \(error.localizedDescription)"
+                model.statusMessage = "Couldn't open the files: \(error.localizedDescription)"
                 model.lastError = error.localizedDescription
             }
         }

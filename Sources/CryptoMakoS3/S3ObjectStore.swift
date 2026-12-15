@@ -97,7 +97,8 @@ public struct PutRetryPolicy: Sendable, Equatable {
     }
 }
 
-public final class S3ObjectStore: ObjectStore {
+/// Lock-protected mutable state only (sessionPick), so sharing across tasks is safe.
+public final class S3ObjectStore: ObjectStore, @unchecked Sendable {
     /// `true` only in DEBUG builds: injected test sessions may talk to http://.
     #if DEBUG
     public static let allowsInsecureInjectedSession = true
@@ -126,6 +127,15 @@ public final class S3ObjectStore: ObjectStore {
     private let sessions: [URLSession]
     private let sessionPickLock = NSLock()
     private var sessionPick: Int = 0
+    /// Set when the endpoint is not allowed (e.g. http:// in a release build). Every
+    /// request then fails closed with this message instead of crashing the app.
+    private let endpointProblem: String?
+    /// Files at least this large upload as S3 multipart (each part retried on its own).
+    public let multipartThreshold: Int64
+    public let multipartPartSize: Int64
+
+    public static let defaultMultipartThreshold: Int64 = 64 * 1024 * 1024
+    public static let defaultMultipartPartSize: Int64 = 16 * 1024 * 1024
 
     /// - Parameter configureSession: Optional mutator for each pooled
     ///   `URLSessionConfiguration` (e.g. apply app-group proxy preferences).
@@ -134,16 +144,19 @@ public final class S3ObjectStore: ObjectStore {
         settings: S3Settings,
         session: URLSession? = nil,
         putRetry: PutRetryPolicy = .default,
+        multipartThreshold: Int64 = S3ObjectStore.defaultMultipartThreshold,
+        multipartPartSize: Int64 = S3ObjectStore.defaultMultipartPartSize,
         configureSession: ((URLSessionConfiguration) -> Void)? = nil
     ) {
         self.putRetry = putRetry
+        self.multipartThreshold = max(multipartThreshold, 1)
+        self.multipartPartSize = max(multipartPartSize, 1)
         // Product policy: HTTPS/ATS only. The http:// exception for injected
         // sessions (unit tests with MockURLProtocol) exists only in DEBUG builds;
         // release builds always require https://.
-        precondition(
-            Self.isEndpointAllowed(settings.endpoint, sessionInjected: session != nil),
-            "CryptoMako iOS requires https:// S3 endpoints (got \(settings.endpoint.absoluteString))"
-        )
+        self.endpointProblem = Self.isEndpointAllowed(settings.endpoint, sessionInjected: session != nil)
+            ? nil
+            : "The endpoint URL must start with https:// (got \(settings.endpoint.scheme ?? "no scheme")://)."
         self.settings = settings
         if let session {
             self.sessions = [session]
@@ -158,7 +171,9 @@ public final class S3ObjectStore: ObjectStore {
                 // Per-session cap; pool size multiplies total connections under HTTP/2.
                 config.httpMaximumConnectionsPerHost = 8
                 config.httpShouldUsePipelining = true
-                config.timeoutIntervalForRequest = 600
+                // Idle timeout between packets, not a total limit: 2 min of silence means the
+                // connection is gone. Large files are multipart, so one part retries, not the file.
+                config.timeoutIntervalForRequest = 120
                 config.timeoutIntervalForResource = 86_400
                 configureSession?(config)
                 return config
@@ -252,6 +267,9 @@ public final class S3ObjectStore: ObjectStore {
     /// Internal marker: a PUT attempt got a retryable HTTP status (5xx).
     private struct RetryableHTTPStatus: Error {
         let status: Int
+        /// Retry right away without spending the retry budget (e.g. resend without
+        /// a conditional header the server rejected).
+        var immediate = false
     }
 
     #if canImport(OSLog)
@@ -277,6 +295,9 @@ public final class S3ObjectStore: ObjectStore {
                 return
             } catch is CancellationError {
                 throw CancellationError()
+            } catch let http as RetryableHTTPStatus where http.immediate {
+                attempt -= 1
+                continue
             } catch let store as ObjectStoreError {
                 // Already mapped by `check` (403/404/4xx) — fail closed, no retry.
                 throw store
@@ -324,28 +345,73 @@ public final class S3ObjectStore: ObjectStore {
     }
 
     public func putObject(key: String, data: Data) async throws {
+        _ = try await putObject(key: key, data: data, condition: .none)
+    }
+
+    public func putObject(key: String, from fileURL: URL) async throws {
+        _ = try await putObject(key: key, from: fileURL, condition: .none)
+    }
+
+    /// Conditional headers for a write. Servers that ignore them are covered by the
+    /// HEAD-compare in verify(_:key:) that runs first.
+    private static func conditionHeaders(_ condition: WriteCondition) -> [String: String] {
+        switch condition {
+        case .none: return [:]
+        case .ifNoneMatch: return ["If-None-Match": "*"]
+        case .ifMatch(let eTag): return ["If-Match": "\"\(WriteCondition.normalize(eTag))\""]
+        }
+    }
+
+    /// True when the server rejected the conditional header itself (old MinIO, some
+    /// S3-compatibles): retry once without it, since the HEAD-compare already passed.
+    private static func rejectsConditionalHeader(_ response: URLResponse, body: Data?) -> Bool {
+        guard let http = response as? HTTPURLResponse else { return false }
+        if http.statusCode == 501 { return true }
+        guard http.statusCode == 400, let code = body.flatMap(S3ErrorBody.parse)?.code else { return false }
+        return code == "NotImplemented" || code == "InvalidArgument"
+    }
+
+    private static func eTag(of response: URLResponse) -> String? {
+        (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "ETag").map(WriteCondition.normalize)
+    }
+
+    public func putObject(key: String, data: Data, condition: WriteCondition) async throws -> String? {
+        try await verify(condition, key: key)
         // Hash the body so MinIO/S3 accept the SigV4 signature. Success means
         // the remote object exists — never treat a local CloudStorage write as done.
         let digest = SHA256.hash(data: data)
         let payloadHash = digest.map { String(format: "%02x", $0) }.joined()
+        var headers = Self.conditionHeaders(condition)
+        var eTag: String?
         try await withPutRetry(key: key) {
             // Re-sign every attempt (fresh x-amz-date) and pick a fresh pooled session
             // so a retry rides a new TCP flow.
             var request = try self.signedRequest(method: "PUT", key: key, query: [], payloadHash: payloadHash)
+            for (k, v) in headers { request.setValue(v, forHTTPHeaderField: k) }
             request.httpBody = data
             request.setValue(String(data.count), forHTTPHeaderField: "Content-Length")
             let (body, response) = try await self.nextSession().data(for: request)
+            if !headers.isEmpty, Self.rejectsConditionalHeader(response, body: body) {
+                headers = [:]
+                throw RetryableHTTPStatus(status: 0, immediate: true)
+            }
             try self.checkPut(response, key: key, body: body)
+            eTag = Self.eTag(of: response)
         }
-        // PUT HTTP 2xx is durable success. The follow-up HEAD doubled RTT per object
-        // and starved Backup Sync on latency-bound uplinks (small-file death << 1 Mbps).
+        // PUT HTTP 2xx is durable success. No follow-up HEAD (it doubled RTT per object).
+        return eTag
     }
 
     /// Stream ciphertext from disk with UNSIGNED-PAYLOAD (no full-file RAM + SHA256).
-    /// Overrides the protocol default that `Data(contentsOf:)` + hashed put — that path
-    /// was a primary Backup Sync throughput / memory bottleneck.
-    public func putObject(key: String, from fileURL: URL) async throws {
-        let size = (try? fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+    /// Large files go multipart so a dropped connection costs one part, not the file.
+    public func putObject(key: String, from fileURL: URL, condition: WriteCondition) async throws -> String? {
+        let size = Int64((try? fileURL.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0)
+        try await verify(condition, key: key)
+        if size >= multipartThreshold {
+            return try await multipartUpload(key: key, fileURL: fileURL, size: size, condition: condition)
+        }
+        var headers = Self.conditionHeaders(condition)
+        var eTag: String?
         try await withPutRetry(key: key) {
             var request = try self.signedRequest(
                 method: "PUT",
@@ -353,11 +419,148 @@ public final class S3ObjectStore: ObjectStore {
                 query: [],
                 payloadHash: "UNSIGNED-PAYLOAD"
             )
+            for (k, v) in headers { request.setValue(v, forHTTPHeaderField: k) }
             request.setValue(String(size), forHTTPHeaderField: "Content-Length")
-            let (_, response) = try await self.nextSession().upload(for: request, fromFile: fileURL)
+            let (body, response) = try await self.nextSession().upload(for: request, fromFile: fileURL)
+            if !headers.isEmpty, Self.rejectsConditionalHeader(response, body: body) {
+                headers = [:]
+                throw RetryableHTTPStatus(status: 0, immediate: true)
+            }
             try self.checkPut(response, key: key, body: nil)
+            eTag = Self.eTag(of: response)
+        }
+        return eTag
+    }
+
+    // MARK: Multipart
+
+    private func multipartUpload(key: String, fileURL: URL, size: Int64, condition: WriteCondition) async throws -> String? {
+        // 1) Create
+        var uploadID = ""
+        try await withPutRetry(key: key) {
+            let request = try self.signedRequest(method: "POST", key: key, query: [URLQueryItem(name: "uploads", value: "")])
+            let (body, response) = try await self.nextSession().data(for: request)
+            try self.checkPut(response, key: key, body: body)
+            guard let id = Self.xmlValue("UploadId", in: body) else {
+                throw ObjectStoreError.transport("multipart upload for \(key) returned no UploadId")
+            }
+            uploadID = id
+        }
+        do {
+            // 2) Parts, one at a time, each with its own retry budget.
+            let handle = try FileHandle(forReadingFrom: fileURL)
+            defer { try? handle.close() }
+            var parts: [(Int, String)] = []
+            var offset: Int64 = 0
+            var number = 1
+            while offset < size {
+                try Task.checkCancellation()
+                try handle.seek(toOffset: UInt64(offset))
+                let chunk = try handle.read(upToCount: Int(min(multipartPartSize, size - offset))) ?? Data()
+                guard !chunk.isEmpty else { break }
+                let hash = SHA256.hash(data: chunk).map { String(format: "%02x", $0) }.joined()
+                let partNumber = number
+                var partTag = ""
+                try await withPutRetry(key: key) {
+                    var request = try self.signedRequest(
+                        method: "PUT", key: key,
+                        query: [URLQueryItem(name: "partNumber", value: String(partNumber)), URLQueryItem(name: "uploadId", value: uploadID)],
+                        payloadHash: hash
+                    )
+                    request.httpBody = chunk
+                    request.setValue(String(chunk.count), forHTTPHeaderField: "Content-Length")
+                    let (body, response) = try await self.nextSession().data(for: request)
+                    try self.checkPut(response, key: key, body: body)
+                    partTag = Self.eTag(of: response) ?? ""
+                }
+                parts.append((partNumber, partTag))
+                offset += Int64(chunk.count)
+                number += 1
+            }
+            // 3) Complete (conditional headers apply to the final object).
+            var xml = "<CompleteMultipartUpload>"
+            for (n, tag) in parts { xml += "<Part><PartNumber>\(n)</PartNumber><ETag>\"\(tag)\"</ETag></Part>" }
+            xml += "</CompleteMultipartUpload>"
+            let payload = Data(xml.utf8)
+            let payloadHash = SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()
+            var headers = Self.conditionHeaders(condition)
+            var eTag: String?
+            try await withPutRetry(key: key) {
+                var request = try self.signedRequest(method: "POST", key: key, query: [URLQueryItem(name: "uploadId", value: uploadID)], payloadHash: payloadHash)
+                for (k, v) in headers { request.setValue(v, forHTTPHeaderField: k) }
+                request.httpBody = payload
+                request.setValue(String(payload.count), forHTTPHeaderField: "Content-Length")
+                let (body, response) = try await self.nextSession().data(for: request)
+                if !headers.isEmpty, Self.rejectsConditionalHeader(response, body: body) {
+                    headers = [:]
+                    throw RetryableHTTPStatus(status: 0, immediate: true)
+                }
+                try self.checkPut(response, key: key, body: body)
+                // S3 can answer 200 with an <Error> document when completion fails late.
+                if let code = S3ErrorBody.parse(body)?.code, !code.isEmpty {
+                    if code == "PreconditionFailed" { throw ObjectStoreError.preconditionFailed(key) }
+                    throw RetryableHTTPStatus(status: 500)
+                }
+                eTag = Self.xmlValue("ETag", in: body).map(WriteCondition.normalize) ?? Self.eTag(of: response)
+            }
+            return eTag
+        } catch {
+            // Never leave billable orphan parts behind.
+            if let abort = try? signedRequest(method: "DELETE", key: key, query: [URLQueryItem(name: "uploadId", value: uploadID)]) {
+                _ = try? await nextSession().data(for: abort)
+            }
+            throw error
         }
     }
+
+    private static func xmlValue(_ tag: String, in data: Data) -> String? {
+        guard let text = String(data: data, encoding: .utf8),
+              let open = text.range(of: "<\(tag)>"),
+              let close = text.range(of: "</\(tag)>", range: open.upperBound..<text.endIndex)
+        else { return nil }
+        return String(text[open.upperBound..<close.lowerBound])
+            .replacingOccurrences(of: "&quot;", with: "\"")
+            .replacingOccurrences(of: "&#34;", with: "\"")
+    }
+
+    // MARK: Copy
+
+    /// Server-side CopyObject (ciphertext never leaves the bucket). Falls back to
+    /// download + upload when the server can't copy (too large / not implemented).
+    public func copyObject(from sourceKey: String, to destinationKey: String, condition: WriteCondition) async throws {
+        try await verify(condition, key: destinationKey)
+        let encodedSource = "/" + settings.bucket + "/" + (sourceKey.addingPercentEncoding(withAllowedCharacters: Self.copySourceAllowed) ?? sourceKey)
+        do {
+            try await withPutRetry(key: destinationKey) {
+                let request = try self.signedRequest(
+                    method: "PUT", key: destinationKey, query: [],
+                    signedHeaders: ["x-amz-copy-source": encodedSource]
+                )
+                let (body, response) = try await self.nextSession().data(for: request)
+                // No server-side copy here (501 / NotImplemented): fall back below, no retries.
+                if let http = response as? HTTPURLResponse,
+                   http.statusCode == 501 || (http.statusCode == 400 && S3ErrorBody.parse(body)?.code == "NotImplemented") {
+                    throw ObjectStoreError.transport("NotImplemented: CopyObject for \(destinationKey)")
+                }
+                try self.checkPut(response, key: destinationKey, body: body)
+                if let code = S3ErrorBody.parse(body)?.code, !code.isEmpty {
+                    throw RetryableHTTPStatus(status: 500)
+                }
+            }
+        } catch ObjectStoreError.transport(let message) where message.contains("NotImplemented") || message.contains("EntityTooLarge") || message.contains("InvalidRequest") {
+            let temp = FileManager.default.temporaryDirectory
+                .appendingPathComponent("cryptomako-copy-\(UUID().uuidString).c9r")
+            defer { try? FileManager.default.removeItem(at: temp) }
+            try await getObject(key: sourceKey, to: temp)
+            _ = try await putObject(key: destinationKey, from: temp, condition: condition)
+        }
+    }
+
+    private static let copySourceAllowed: CharacterSet = {
+        var set = CharacterSet.alphanumerics
+        set.insert(charactersIn: "-._~/")
+        return set
+    }()
 
     public func deleteObject(key: String) async throws {
         let request = try signedRequest(method: "DELETE", key: key, query: [])
@@ -367,7 +570,10 @@ public final class S3ObjectStore: ObjectStore {
 
     // MARK: - Request building
 
-    private func signedRequest(method: String, key: String, query: [URLQueryItem], payloadHash: String = SigV4.emptyPayloadSHA256) throws -> URLRequest {
+    private func signedRequest(method: String, key: String, query: [URLQueryItem], payloadHash: String = SigV4.emptyPayloadSHA256, signedHeaders: [String: String] = [:]) throws -> URLRequest {
+        if let endpointProblem {
+            throw ObjectStoreError.transport(endpointProblem)
+        }
         guard var components = URLComponents(url: settings.endpoint, resolvingAgainstBaseURL: false) else {
             throw ObjectStoreError.transport("bad endpoint")
         }
@@ -396,7 +602,8 @@ public final class S3ObjectStore: ObjectStore {
                 secretKey: settings.secretKey,
                 region: settings.region
             ),
-            payloadHash: payloadHash
+            payloadHash: payloadHash,
+            extraHeaders: signedHeaders
         )
         for (name, value) in headers {
             request.setValue(value, forHTTPHeaderField: name)
@@ -426,6 +633,10 @@ public final class S3ObjectStore: ObjectStore {
                 throw ObjectStoreError.notFound(key)
             }
             throw ObjectStoreError.transport("HTTP 404 for \(key) (\(method))\(Self.errorDetail(body))")
+        case 412:
+            throw ObjectStoreError.preconditionFailed(key)
+        case 409 where body.flatMap(S3ErrorBody.parse)?.code == "ConditionalRequestConflict":
+            throw ObjectStoreError.preconditionFailed(key)
         case 401, 403:
             // Auth / SigV4 signature / clock skew. Fail closed; never retried.
             throw ObjectStoreError.accessDenied("access denied for \(key) (HTTP \(http.statusCode), \(method))\(Self.errorDetail(body))")

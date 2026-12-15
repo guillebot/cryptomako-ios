@@ -88,4 +88,31 @@ final class MinIOIntegrationTests: XCTestCase {
         let missing = await explain(makeStore(secret: env.secretKey, bucket: "no-such-bucket-cm"), bucket: "no-such-bucket-cm")
         XCTAssertTrue(missing.contains("doesn't exist"), missing)
     }
+
+    // MARK: Write path (conditional writes, multipart, copy, conflicts, unpadded names)
+
+    func testConditionalPutsAgainstMinIO() async throws {
+        try await WriteScenarios.conditionalPuts(makeStore(secret: env.secretKey), prefix: prefix)
+    }
+
+    func testMultipartAgainstMinIO() async throws {
+        // S3 requires parts of at least 5 MiB except the last.
+        let store = S3ObjectStore(
+            settings: S3Settings(endpoint: env.endpoint, region: "us-east-1", bucket: env.bucket,
+                                 accessKey: env.accessKey, secretKey: env.secretKey, pathStyle: true),
+            session: URLSession(configuration: .ephemeral),
+            putRetry: PutRetryPolicy(maxAttempts: 2, baseDelay: 0, maxDelay: 0),
+            multipartThreshold: 5 * 1024 * 1024,
+            multipartPartSize: 5 * 1024 * 1024
+        )
+        try await WriteScenarios.multipart(store, prefix: prefix, size: 11 * 1024 * 1024 + 123, scratch: scratch)
+    }
+
+    func testServerSideCopyAgainstMinIO() async throws {
+        try await WriteScenarios.copy(makeStore(secret: env.secretKey), prefix: prefix)
+    }
+
+    func testVaultConflictsAndUnpaddedNamesAgainstMinIO() async throws {
+        try await WriteScenarios.vaultConflictsAndUnpaddedNames(makeStore(secret: env.secretKey), location: location(), scratch: scratch)
+    }
 }

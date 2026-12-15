@@ -49,7 +49,8 @@ final class JWTTests: XCTestCase {
 
     func testInvalidJWTDoesNotLeakDetails() {
         let error = VaultError.invalidJWT
-        XCTAssertEqual(error.errorDescription, "unlock failed")
+        XCTAssertEqual(error.errorDescription, VaultError.unlockFailed.errorDescription, "same text as a wrong password")
+        XCTAssertFalse(error.errorDescription?.contains("JWT") ?? true)
     }
 }
 

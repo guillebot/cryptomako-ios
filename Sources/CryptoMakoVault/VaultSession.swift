@@ -8,7 +8,7 @@ public final class VaultSession: @unchecked Sendable {
     public let cryptor: Cryptor
     public let rootCipherPrefix: String
 
-    let store: any ObjectStore
+    public let store: any ObjectStore
     /// Kept so Backup Sync can mint per-task Cryptors and encrypt in parallel.
     private let masterkey: Masterkey
     private let scheme: CryptorScheme
@@ -157,6 +157,13 @@ public final class VaultSession: @unchecked Sendable {
     /// issued a serial GET — that prep phase never reached puts and left the
     /// uplink near idle while Sync said "running".
     public func listFileNames(dirId: String = "") async throws -> Set<String> {
+        Set(try await listFileNodes(dirId: dirId).map(\.cleartextName))
+    }
+
+    /// File entries of one folder, without the per-subfolder dir.c9r GETs of list().
+    /// Same duplicate handling as list(): one node per cleartext name, each pointing
+    /// at the S3 key it was actually listed under.
+    public func listFileNodes(dirId: String = "") async throws -> [VaultNode] {
         let dirPrefix = try withCryptor {
             try DirLayout.ciphertextDirectoryPrefix(
                 prefix: location.prefix,
@@ -165,36 +172,35 @@ public final class VaultSession: @unchecked Sendable {
             )
         }
         let listing = try await store.listImmediate(prefix: dirPrefix)
-        var names = Set<String>()
+        var nodes: [VaultNode] = []
         for object in listing.objects {
             let name = relativeName(object.key, prefix: dirPrefix)
-            guard !name.contains("/"), !name.isEmpty, name != "dirid.c9r" else { continue }
-            guard name.hasSuffix(".c9r") else { continue }
-            let cipherBare = String(name.dropLast(4))
-            guard let clear = try? withCryptor({
-                try cryptor.decryptFileName(cipherBare, dirId: Data(dirId.utf8))
-            }), VaultNameValidator.isValid(clear) else { continue }
-            names.insert(clear)
+            guard !name.contains("/"), !name.isEmpty, name != "dirid.c9r", name.hasSuffix(".c9r") else { continue }
+            if let node = try await nodeForFileObject(name: name, parentDirId: dirId, object: object) {
+                nodes.append(node)
+            }
         }
-        // Shortened files live under `.c9s/` prefixes; one name.c9s GET each.
-        // Rare vs full-tree dir.c9r fan-out — only resolve when present.
+        // Shortened files live under .c9s/ prefixes; one name.c9s GET each.
         for common in listing.commonPrefixes {
             let folderName = relativeName(common, prefix: dirPrefix)
                 .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-            guard folderName.hasSuffix(".c9s") else { continue }
+            guard folderName.hasSuffix(".c9s"), !folderName.contains("/") else { continue }
             let folderPrefix = common.hasSuffix("/") ? common : common + "/"
-            guard let nameBytes = try? await store.getObject(key: folderPrefix + "name.c9s") else { continue }
-            let longName = String(data: nameBytes, encoding: .utf8)?
-                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            let cipherBare = longName.hasSuffix(".c9r") ? String(longName.dropLast(4)) : longName
-            // Only count as a file if contents exist (dirs also use .c9s).
-            guard (try? await store.headObject(key: folderPrefix + "contents.c9r")) != nil else { continue }
-            guard let clear = try? withCryptor({
-                try cryptor.decryptFileName(cipherBare, dirId: Data(dirId.utf8))
-            }), VaultNameValidator.isValid(clear) else { continue }
-            names.insert(clear)
+            guard let meta = try? await store.headObject(key: folderPrefix + "contents.c9r"),
+                  let clear = try await shortenedCleartextName(parentDirId: dirId, folderPrefix: folderPrefix)
+            else { continue }
+            nodes.append(VaultNode(
+                cleartextName: clear,
+                kind: .file,
+                cipherName: folderName,
+                parentDirId: dirId,
+                dirId: nil,
+                ciphertextKey: folderPrefix + "contents.c9r",
+                size: meta.size,
+                eTag: meta.eTag
+            ))
         }
-        return names
+        return CipherNames.collapsingDuplicates(nodes)
     }
 
     /// O(1) lookup: encrypt expected cipher name and GET `dir.c9r` (no full LIST).
@@ -217,10 +223,13 @@ public final class VaultSession: @unchecked Sendable {
             let data = try await store.getObject(key: dirMarkerKey)
             let id = String(data: data, encoding: .utf8)?
                 .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            return id.isEmpty ? nil : id
+            if !id.isEmpty { return id }
         } catch ObjectStoreError.notFound {
-            return nil
+            // Fall through: the folder may be stored under another spelling of the same
+            // name (e.g. unpadded base64url from CryptoMako for Windows).
         }
+        let match = try await list(dirId: parentDirId).first { $0.kind == .directory && $0.cleartextName == name }
+        return match?.dirId
     }
 
     public func list(dirId: String = "") async throws -> [VaultNode] {
@@ -263,8 +272,22 @@ public final class VaultSession: @unchecked Sendable {
             }
         }
 
+        nodes = CipherNames.collapsingDuplicates(nodes)
         nodes.sort { $0.cleartextName.localizedStandardCompare($1.cleartextName) == .orderedAscending }
         return nodes
+    }
+
+    /// Cleartext name of a shortened (.c9s) entry. The stored name.c9s is authoritative:
+    /// it is decoded as written (padded or not), never recomputed from the hash.
+    func shortenedCleartextName(parentDirId: String, folderPrefix: String) async throws -> String? {
+        guard let nameBytes = try? await store.getObject(key: folderPrefix + "name.c9s") else { return nil }
+        let longName = String(data: nameBytes, encoding: .utf8)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let cipherBare = longName.hasSuffix(".c9r") ? String(longName.dropLast(4)) : longName
+        guard let clear = try? withCryptor({
+            try cryptor.decryptFileName(CipherNames.padded(cipherBare), dirId: Data(parentDirId.utf8))
+        }), VaultNameValidator.isValid(clear) else { return nil }
+        return clear
     }
 
     public func listRecursive(at cleartextPath: String = "/", maxEntries: Int = 5_000) async throws -> [(String, VaultNode)] {
@@ -368,7 +391,7 @@ public final class VaultSession: @unchecked Sendable {
         let cipherBare = String(name.dropLast(4)) // strip .c9r
         let clear: String
         do {
-            clear = try withCryptor { try cryptor.decryptFileName(cipherBare, dirId: Data(parentDirId.utf8)) }
+            clear = try withCryptor { try cryptor.decryptFileName(CipherNames.padded(cipherBare), dirId: Data(parentDirId.utf8)) }
         } catch {
             return nil
         }
@@ -397,7 +420,7 @@ public final class VaultSession: @unchecked Sendable {
         let cipherBare = String(cipherName.dropLast(4))
         let clear: String
         do {
-            clear = try withCryptor { try cryptor.decryptFileName(cipherBare, dirId: Data(parentDirId.utf8)) }
+            clear = try withCryptor { try cryptor.decryptFileName(CipherNames.padded(cipherBare), dirId: Data(parentDirId.utf8)) }
         } catch {
             return nil
         }
@@ -449,7 +472,7 @@ public final class VaultSession: @unchecked Sendable {
         }
         let clear: String
         do {
-            clear = try withCryptor { try cryptor.decryptFileName(cipherBare, dirId: Data(parentDirId.utf8)) }
+            clear = try withCryptor { try cryptor.decryptFileName(CipherNames.padded(cipherBare), dirId: Data(parentDirId.utf8)) }
         } catch {
             return nil
         }

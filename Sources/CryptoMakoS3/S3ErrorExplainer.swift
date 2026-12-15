@@ -132,17 +132,22 @@ public enum S3ErrorExplainer {
 
     /// Plain-language text for any error; non-S3 errors keep their own description.
     public static func humanReadable(_ error: Error, bucket: String?) -> String {
+        let ns = error as NSError
+        if ns.domain == NSURLErrorDomain, let network = networkExplanation("NSURLErrorDomain \(ns.code)") {
+            return network
+        }
         let text: String
         if let store = error as? ObjectStoreError {
             switch store {
             case .transport(let message), .accessDenied(let message), .unavailable(let message):
                 text = message
-            case .notFound:
+            case .notFound, .preconditionFailed:
                 text = store.localizedDescription
             }
         } else {
             text = error.localizedDescription
         }
+        if let network = networkExplanation(text) { return network }
         guard let detail = detail(fromTransportMessage: text) else { return text }
         return explain(detail, bucket: bucket)
     }
@@ -183,6 +188,26 @@ public enum S3ErrorExplainer {
             while summary.hasSuffix(".") { summary.removeLast() }
             let status = detail.status.map { "HTTP \($0)" } ?? "error"
             return "The S3 server returned \(status)\(what.isEmpty ? "" : " for \(what)")\(summary.isEmpty ? "" : ": \(summary)")."
+        }
+    }
+
+    /// Plain text for the URLSession failures people actually hit (offline, timeouts,
+    /// wrong host, TLS), which otherwise surface as "NSURLErrorDomain -1009: …".
+    public static func networkExplanation(_ text: String) -> String? {
+        guard let code = firstMatch(#"NSURLErrorDomain (-?\d+)"#, in: text).flatMap(Int.init) else { return nil }
+        switch code {
+        case -1009, -1020:
+            return "This device is offline. Connect to the internet and try again."
+        case -1001:
+            return "The S3 server didn't answer in time. Check the connection and try again."
+        case -1003, -1004, -1006:
+            return "Couldn't reach the S3 server. Check the endpoint URL and that the server is running."
+        case -1005:
+            return "The connection to the S3 server dropped. Try again."
+        case -1200, -1201, -1202, -1203, -1204, -1205, -1206:
+            return "The S3 server's HTTPS certificate isn't trusted, so CryptoMako didn't connect. Check the endpoint URL; the server needs a valid certificate."
+        default:
+            return nil
         }
     }
 

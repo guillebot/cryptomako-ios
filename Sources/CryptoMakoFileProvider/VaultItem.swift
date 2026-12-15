@@ -75,6 +75,12 @@ final class VaultItem: NSObject, NSFileProviderItem {
 
     var isDownloaded: Bool { downloadedFlag }
 
+    /// Same item under another identifier (renames/moves keep the identifier the system asked about).
+    func withIdentifier(_ id: NSFileProviderItemIdentifier) -> VaultItem {
+        VaultItem(identifier: id, parent: parentItemIdentifier, filename: filename, contentType: contentType,
+                  capabilities: capabilities, documentSize: documentSize, itemVersion: itemVersion, downloaded: downloadedFlag)
+    }
+
     /// Remote-authoritative vault: directories exist on MinIO once listed.
     /// FPFS previously left folders as isUploaded=0, which can suppress Delete.
     var isUploaded: Bool { true }
@@ -106,8 +112,7 @@ final class VaultItem: NSObject, NSFileProviderItem {
             contentType: .folder,
             // Same delete model as files: .allowsDeleting (no .allowsTrashing) so Finder
             // shows Delete → deleteItem → fail-closed remote recursive MinIO delete.
-            // Include .allowsRenaming for Finder menu parity with files (rename still
-            // fail-closed in modifyItem until implemented).
+            // Rename/move: modifyItem moves only the folder's dir.c9r.
             capabilities: directoryCapabilities,
             documentSize: nil,
             itemVersion: directoryVersion,

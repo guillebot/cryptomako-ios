@@ -67,14 +67,28 @@ final class ParityTests: XCTestCase {
         XCTAssertEqual(defaults.outcome, .freshInstall)
     }
 
-    func testUnreadableStoreIsSetAsideAndRebuiltFromLegacy() throws {
-        try Data("{ not json".utf8).write(to: storeURL)
+    func testUnreadableStoreFailsLoudlyKeepsACopyAndNeverOverwrites() throws {
+        let garbage = Data("{ not json".utf8)
+        try garbage.write(to: storeURL)
         let legacy = legacySettings()
-        let result = try VaultProfilesStore.loadOrMigrate(storeURL: storeURL, legacySettings: { legacy })
-        XCTAssertEqual(result.outcome, .recoveredFromUnreadableStore)
-        XCTAssertEqual(result.store.profiles.count, 1)
+        XCTAssertThrowsError(try VaultProfilesStore.loadOrMigrate(storeURL: storeURL, legacySettings: { legacy })) { error in
+            let unreadable = error as? VaultProfilesStore.UnreadableStoreError
+            XCTAssertNotNil(unreadable)
+            XCTAssertNotNil(unreadable?.backupURL)
+            XCTAssertTrue(unreadable?.localizedDescription.contains("vaults.json") == true)
+        }
+        XCTAssertEqual(try Data(contentsOf: storeURL), garbage, "never overwritten or replaced by a fallback")
+        // A second attempt doesn't pile up copies of the same bytes.
+        _ = try? VaultProfilesStore.loadOrMigrate(storeURL: storeURL, legacySettings: { legacy })
         let aside = try FileManager.default.contentsOfDirectory(atPath: tmp.path).filter { $0.hasPrefix("vaults.json.unreadable-") }
-        XCTAssertEqual(aside.count, 1, "the unreadable file is kept for inspection, never overwritten")
+        XCTAssertEqual(aside.count, 1, "the unreadable file is kept for inspection")
+
+        // Start Over is the explicit recovery: copy kept, new list built.
+        let fresh = try VaultProfilesStore.startOver(storeURL: storeURL, legacySettings: { legacy })
+        XCTAssertEqual(fresh.store.profiles.count, 1)
+        XCTAssertEqual(VaultProfilesStore.load(from: storeURL), fresh.store)
+        let asideAfter = try FileManager.default.contentsOfDirectory(atPath: tmp.path).filter { $0.hasPrefix("vaults.json.unreadable-") }
+        XCTAssertEqual(asideAfter.count, 1)
     }
 
     func testNewVaultsUseSuffixedKeychainAccounts() {

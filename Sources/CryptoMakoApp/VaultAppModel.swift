@@ -36,6 +36,8 @@ final class VaultAppModel: ObservableObject, Identifiable {
     @Published var backupTotal = 0
     @Published var backupCurrentName = ""
     @Published var backupSkipped = 0
+    /// Files left alone because they haven't changed since the last upload (BackupSyncState).
+    @Published var backupUnchanged = 0
     /// Vault ciphertext files removed in Sync mode (always 0 in Backup mode).
     @Published var backupDeleted = 0
     /// Backup sources whose destination is this vault (kept current by `VaultListModel`).
@@ -97,7 +99,7 @@ final class VaultAppModel: ObservableObject, Identifiable {
             if !password.isEmpty {
                 try CredentialStore.saveSharedOrLocal(password, account: profile.passwordAccount)
             }
-            statusMessage = "Connection saved (secrets in Keychain)."
+            statusMessage = "Connection saved. The secret access key and password are in the Keychain."
         } catch {
             statusMessage = "Save failed: \(error.localizedDescription)"
             lastError = error.localizedDescription
@@ -118,10 +120,45 @@ final class VaultAppModel: ObservableObject, Identifiable {
             return error.localizedDescription
         }
         profile = updated
-        if isUnlocked {
-            await registerFileProviderDomainIfNeeded()
+        if isUnlocked, updated.finderName == nil {
+            // Files name follows the vault name: update it in place (same identifier).
+            await registerFileProviderDomainIfNeeded(refreshOnly: true)
         }
         return nil
+    }
+
+    /// Files location name (finderName). Empty = default "CryptoMako - <vault name>".
+    /// Display only: the domain identifier cryptomako.ios.<jti> never changes.
+    func setFilesName(_ raw: String) async -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        var updated = profile
+        updated.finderName = trimmed.isEmpty ? nil : trimmed
+        if !trimmed.isEmpty, let problem = FilesLocationName.problem(trimmed, others: list?.filesNames(except: profile.id) ?? []) {
+            return problem
+        }
+        do {
+            try list?.persist(updated)
+        } catch {
+            return error.localizedDescription
+        }
+        profile = updated
+        if isUnlocked {
+            await registerFileProviderDomainIfNeeded(refreshOnly: true)
+        }
+        return nil
+    }
+
+    /// "Keep in Files after CryptoMako closes" (default on).
+    func setKeepInFiles(_ on: Bool) {
+        var updated = profile
+        updated.keepInFilesWhenAppCloses = on
+        do {
+            try list?.persist(updated)
+            profile = updated
+        } catch {
+            lastError = error.localizedDescription
+            statusMessage = "Couldn't save: \(error.localizedDescription)"
+        }
     }
 
     /// "Unlock when the app opens" (per-vault auto-connect; stored as `autoReconnect`).
@@ -134,7 +171,7 @@ final class VaultAppModel: ObservableObject, Identifiable {
             profile = updated
         } catch {
             lastError = error.localizedDescription
-            statusMessage = "Save failed: \(error.localizedDescription)"
+            statusMessage = "Couldn't save: \(error.localizedDescription)"
         }
     }
 
@@ -143,9 +180,10 @@ final class VaultAppModel: ObservableObject, Identifiable {
         self.session = session
         pathStack = []
         phase = .browsing
+        AppUnlockMarker.markUnlocked(vaultID: profile.id)
         do {
             try await reloadListing()
-            statusMessage = "Unlocked (format \(session.config.format))."
+            statusMessage = "Unlocked."
         } catch {
             statusMessage = S3ErrorExplainer.humanReadable(error, bucket: settings.isLocal ? nil : settings.bucket)
             lastError = statusMessage
@@ -188,11 +226,12 @@ final class VaultAppModel: ObservableObject, Identifiable {
             try await reloadListing()
             saveConnection()
             phase = .browsing
-            statusMessage = "Unlocked (format \(session.config.format))."
+            statusMessage = "Unlocked."
+            AppUnlockMarker.markUnlocked(vaultID: profile.id)
             list?.noteActive(profile.id)
             await registerFileProviderDomainIfNeeded()
             _ = ShareInbox.purgeStale()
-            await importShareInbox()
+            await importShareInbox(includeUnassigned: true)
         } catch {
             session = nil
             nodes = []
@@ -220,7 +259,8 @@ final class VaultAppModel: ObservableObject, Identifiable {
         previewText = nil
         previewTitle = nil
         phase = .locked
-        statusMessage = "Locked. Backup cancelled; Files location removing."
+        statusMessage = "Locking…"
+        AppUnlockMarker.clear(vaultID: profile.id)
         // 3) Scrub open/preview temps (secrets stay in Keychain).
         Self.scrubOpenTemps()
         // 4) Unregister Files domain and await so Lock is durable before return.
@@ -273,6 +313,8 @@ final class VaultAppModel: ObservableObject, Identifiable {
         defer { try? FileManager.default.removeItem(at: dest) }
         do {
             try await session.fetch(node: node, to: dest)
+            // Cleartext on disk only for this read, readable only while the device is unlocked.
+            try? FileManager.default.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: dest.path)
             // Prefer in-memory text preview; never leave cleartext on disk or show temp paths.
             if let text = try? String(contentsOf: dest, encoding: .utf8), text.utf8.count < 512_000 {
                 previewTitle = node.cleartextName
@@ -280,8 +322,8 @@ final class VaultAppModel: ObservableObject, Identifiable {
                 statusMessage = "Opened \(node.cleartextName)"
             } else {
                 previewTitle = node.cleartextName
-                previewText = "(binary or large file — preview not shown; re-open via Files after unlock)"
-                statusMessage = "Opened \(node.cleartextName) (binary — not cached)"
+                previewText = "No preview for this file. Open it from the Files app."
+                statusMessage = "Opened \(node.cleartextName)."
             }
         } catch {
             statusMessage = error.localizedDescription
@@ -295,7 +337,7 @@ final class VaultAppModel: ObservableObject, Identifiable {
         guard writesEnabled, let session else { return }
         let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty else {
-            statusMessage = "Folder name is empty."
+            statusMessage = "Enter a folder name."
             return
         }
         isBusy = true
@@ -323,17 +365,20 @@ final class VaultAppModel: ObservableObject, Identifiable {
         for url in urls {
             let accessed = url.startAccessingSecurityScopedResource()
             defer { if accessed { url.stopAccessingSecurityScopedResource() } }
-            let name = url.lastPathComponent
-            statusMessage = "Uploading \(name)…"
+            let picked = url.lastPathComponent
+            statusMessage = "Uploading \(picked)…"
             do {
+                // Never replace an existing file: "name 2.ext" like Files does.
+                let name = try await session.availableName(picked, in: currentDirId)
                 _ = try await session.createOrOverwriteFile(
                     parentDirId: currentDirId,
                     cleartextName: name,
-                    contentsURL: url
+                    contentsURL: url,
+                    condition: .ifNoneMatch
                 )
                 ok += 1
             } catch {
-                failed.append("\(name): \(error.localizedDescription)")
+                failed.append("\(picked): \(S3ErrorExplainer.humanReadable(error, bucket: settings.isLocal ? nil : settings.bucket))")
             }
         }
         do {
@@ -343,10 +388,10 @@ final class VaultAppModel: ObservableObject, Identifiable {
             failed.append(error.localizedDescription)
         }
         if failed.isEmpty {
-            statusMessage = "Uploaded \(ok) file(s)."
+            statusMessage = ok == 1 ? "Uploaded 1 file." : "Uploaded \(ok) files."
             lastError = nil
         } else {
-            let msg = "Uploaded \(ok); failed: \(failed.joined(separator: "; "))"
+            let msg = "Uploaded \(ok). Failed: \(failed.joined(separator: "; "))"
             statusMessage = msg
             lastError = msg
         }
@@ -371,28 +416,32 @@ final class VaultAppModel: ObservableObject, Identifiable {
 
     // MARK: - M3 Share inbox
 
-    func importShareInbox() async {
+    /// Imports files shared to this vault (and, for the vault opened last, files from
+    /// older builds that weren't assigned to a vault) into the current folder.
+    func importShareInbox(includeUnassigned: Bool = false) async {
         guard writesEnabled, let session else { return }
-        let staged = ShareInbox.listStaged()
+        var staged = ShareInbox.listStaged(vaultID: profile.id)
+        if includeUnassigned { staged += ShareInbox.listStaged(vaultID: nil) }
         guard !staged.isEmpty else { return }
         isBusy = true
         defer { isBusy = false }
         var ok = 0
         for url in staged {
-            // Strip the UUID- prefix added by ShareInbox.stage
-            let display = displayNameFromStaged(url)
-            statusMessage = "Importing shared \(display)…"
+            let display = Self.displayNameFromStaged(url)
+            statusMessage = "Importing \(display)…"
             do {
+                let name = try await session.availableName(display, in: currentDirId)
                 _ = try await session.createOrOverwriteFile(
                     parentDirId: currentDirId,
-                    cleartextName: display,
-                    contentsURL: url
+                    cleartextName: name,
+                    contentsURL: url,
+                    condition: .ifNoneMatch
                 )
                 ShareInbox.remove(url)
                 ok += 1
             } catch {
-                statusMessage = "Share import failed for \(display): \(error.localizedDescription)"
-                lastError = error.localizedDescription
+                statusMessage = "Couldn't import \(display): \(S3ErrorExplainer.humanReadable(error, bucket: settings.isLocal ? nil : settings.bucket))"
+                lastError = statusMessage
             }
         }
         if ok > 0 {
@@ -400,16 +449,15 @@ final class VaultAppModel: ObservableObject, Identifiable {
                 lastError = error.localizedDescription
             }
             await signalFileProviderRefresh()
-            statusMessage = "Imported \(ok) shared file(s) into \(currentPathLabel)."
+            statusMessage = ok == 1 ? "Imported 1 shared file into \(currentPathLabel)." : "Imported \(ok) shared files into \(currentPathLabel)."
         }
     }
 
-    private func displayNameFromStaged(_ url: URL) -> String {
+    /// Staged files are "<UUID>-<name>". (The UUID itself contains dashes.)
+    static func displayNameFromStaged(_ url: URL) -> String {
         let base = url.lastPathComponent
-        if let dash = base.firstIndex(of: "-"), dash > base.startIndex {
-            let after = base.index(after: dash)
-            let rest = String(base[after...])
-            if !rest.isEmpty { return rest }
+        if base.count > 37, UUID(uuidString: String(base.prefix(36))) != nil, base[base.index(base.startIndex, offsetBy: 36)] == "-" {
+            return String(base.dropFirst(37))
         }
         return base
     }
@@ -430,6 +478,10 @@ final class VaultAppModel: ObservableObject, Identifiable {
 
     private var backupVerb: String {
         backupTransferMode == .sync ? "Sync" : "Backup"
+    }
+
+    private var backupVerbing: String {
+        backupTransferMode == .sync ? "Syncing" : "Backing up"
     }
 
     /// Soft-warn on nested overlap; still adds. Creates a security-scoped bookmark when possible.
@@ -495,6 +547,7 @@ final class VaultAppModel: ObservableObject, Identifiable {
         backupDone = 0
         backupTotal = 0
         backupSkipped = 0
+        backupUnchanged = 0
         backupDeleted = 0
         backupCurrentName = ""
         statusMessage = "Scanning \(rootURL.lastPathComponent)…"
@@ -525,7 +578,7 @@ final class VaultAppModel: ObservableObject, Identifiable {
     func backupAllSources() {
         guard writesEnabled, session != nil else { return }
         guard !backupSources.isEmpty else {
-            statusMessage = "Add a folder first."
+            statusMessage = "Add a folder to back up first."
             return
         }
         if backupTransferMode == .sync {
@@ -544,9 +597,10 @@ final class VaultAppModel: ObservableObject, Identifiable {
         backupDone = 0
         backupTotal = 0
         backupSkipped = 0
+        backupUnchanged = 0
         backupDeleted = 0
         backupCurrentName = ""
-        statusMessage = "\(backupVerb) \(sources.count) source(s)…"
+        statusMessage = sources.count == 1 ? "\(backupVerbing) 1 folder…" : "\(backupVerbing) \(sources.count) folders…"
 
         backupTask = Task { [weak self] in
             guard let self else { return }
@@ -666,10 +720,19 @@ final class VaultAppModel: ObservableObject, Identifiable {
         // Put/update every eligible local file (Backup and Sync).
         let rootDirId = try await session.ensureDirectoryPath(vaultRoot)
         var dirCache: [String: String] = ["": rootDirId]
+        // Skip files unchanged since their last upload, but only when the vault still
+        // has them (one listing per folder), so a file deleted remotely is uploaded again.
+        var syncState = BackupSyncState.load()
+        let stateFolder = "\(profile.id)/\(vaultRoot)"
+        // Existing vault files per folder (one listing each, no per-subfolder GETs), so
+        // an update writes to the key the file is stored under (padded or not).
+        var remoteFiles: [String: [String: VaultNode]] = [:]
+        var sinceSave = 0
+        defer { syncState.save() }
 
         if files.isEmpty && mode == .backup {
             backupActive = false
-            statusMessage = "Nothing to back up (all excluded or empty)."
+            statusMessage = "Nothing to back up: the folder is empty or everything in it is excluded."
             stampFullSync(sourceID: sourceID)
             return ledger
         }
@@ -678,7 +741,7 @@ final class VaultAppModel: ObservableObject, Identifiable {
             try Task.checkCancellation()
             backupCurrentName = entry.relative
             backupDone = index
-            statusMessage = "\(backupVerb) \(index + 1)/\(max(files.count, 1)): \(entry.relative)"
+            statusMessage = "\(backupVerbing) \(index + 1) of \(max(files.count, 1)): \(entry.relative)"
 
             let parentRel = (entry.relative as NSString).deletingLastPathComponent
             let parentKey = parentRel == "." ? "" : parentRel
@@ -693,11 +756,29 @@ final class VaultAppModel: ObservableObject, Identifiable {
                 }
 
                 let name = (entry.relative as NSString).lastPathComponent
+                let values = try? entry.url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+                let size = Int64(values?.fileSize ?? -1)
+                let modified = values?.contentModificationDate ?? Date.distantPast
+                let stateKey = BackupSyncState.key(vaultFolder: stateFolder, relativePath: entry.relative)
+                if remoteFiles[parentDirId] == nil {
+                    let nodes = try await session.listFileNodes(dirId: parentDirId)
+                    remoteFiles[parentDirId] = Dictionary(nodes.map { ($0.cleartextName, $0) }, uniquingKeysWith: { first, _ in first })
+                }
+                let existing = remoteFiles[parentDirId]?[name]
+                if existing != nil, let known = syncState.files[stateKey], known.matches(size: size, contentModification: modified) {
+                    backupUnchanged += 1
+                    backupDone = index + 1
+                    continue
+                }
                 _ = try await session.createOrOverwriteFile(
                     parentDirId: parentDirId,
                     cleartextName: name,
-                    contentsURL: entry.url
+                    contentsURL: entry.url,
+                    replacing: existing
                 )
+                syncState.files[stateKey] = BackupFileFingerprint(size: size, contentModification: modified)
+                sinceSave += 1
+                if sinceSave >= 50 { syncState.save(); sinceSave = 0 }
                 ledger.noteSuccess()
             } catch {
                 // Network/5xx after S3 retries → record and keep going with siblings.
@@ -710,23 +791,28 @@ final class VaultAppModel: ObservableObject, Identifiable {
         // Sync mode: delete vault ciphertext orphans under this source's Backups/<folder>/ only.
         // Never deletes the local/security-scoped source. Fail-closed on remote delete errors.
         if mode == .sync {
-            statusMessage = "Removing vault-only files under \(vaultRoot)/…"
+            statusMessage = "Removing files from \(vaultRoot)/ that are no longer on this device…"
             let deleted = try await pruneVaultOrphans(
                 session: session,
                 rootDirId: rootDirId,
                 localFiles: localEligible
             )
             backupDeleted += deleted
+            // Forget fingerprints of files that are gone locally.
+            let prefix = stateFolder + "/"
+            for key in syncState.files.keys where key.hasPrefix(prefix) && !localEligible.contains(String(key.dropFirst(prefix.count))) {
+                syncState.files[key] = nil
+            }
         }
 
         try await reloadListing()
         await signalFileProviderRefresh()
         backupActive = false
-        let uploaded = backupDone - ledger.failures.count
+        let uploaded = max(backupDone - ledger.failures.count - backupUnchanged, 0)
         if mode == .sync {
-            statusMessage = "Sync done: \(uploaded) file(s), skipped \(backupSkipped), removed \(backupDeleted) vault-only."
+            statusMessage = "Sync done: \(uploaded) uploaded, \(backupUnchanged) unchanged, \(backupSkipped) excluded, \(backupDeleted) removed from the vault."
         } else {
-            statusMessage = "Backup done: \(uploaded) file(s), skipped \(backupSkipped)."
+            statusMessage = "Backup done: \(uploaded) uploaded, \(backupUnchanged) unchanged, \(backupSkipped) excluded."
         }
         if ledger.isEmpty {
             lastError = nil
@@ -794,19 +880,30 @@ final class VaultAppModel: ObservableObject, Identifiable {
         guard let id = registeredDomainID ?? profile.domainIdentifier else { return nil }
         return NSFileProviderDomain(
             identifier: NSFileProviderDomainIdentifier(id),
-            displayName: profile.name
+            displayName: profile.filesName
         )
     }
 
-    /// One File Provider domain per vault: `cryptomako.ios.<jti>`, named after the vault.
-    private func registerFileProviderDomainIfNeeded() async {
+    /// One File Provider domain per vault: cryptomako.ios.<jti>, shown under profile.filesName.
+    /// refreshOnly updates the name of the existing location in place (no removal, so
+    /// downloaded copies stay).
+    private func registerFileProviderDomainIfNeeded(refreshOnly: Bool = false) async {
         // Files location is for remote S3 vaults; local fixtures stay in-app only.
         guard !settings.isLocal, let jti = session?.config.jti, !jti.isEmpty else { return }
         let id = AppIdentifiers.domainIdentifier(jti: jti)
         let domain = NSFileProviderDomain(
             identifier: NSFileProviderDomainIdentifier(id),
-            displayName: profile.name
+            displayName: profile.filesName
         )
+        if refreshOnly {
+            do {
+                try await NSFileProviderManager.add(domain)
+                registeredDomainID = id
+            } catch {
+                statusMessage = "Couldn't rename the Files location: \(error.localizedDescription)"
+            }
+            return
+        }
         do {
             let existing = (try? await NSFileProviderManager.domains()) ?? []
             let claimed = Set(list?.store.profiles.compactMap(\.domainIdentifier) ?? [])
@@ -818,10 +915,10 @@ final class VaultAppModel: ObservableObject, Identifiable {
             }
             try await NSFileProviderManager.add(domain)
             registeredDomainID = id
-            statusMessage += " Files location registered."
+            statusMessage += " It's in the Files app as “\(profile.filesName)”."
         } catch {
             // Non-fatal: unlock still succeeds; Files may need a device build + provisioning.
-            statusMessage += " (Files provider: \(error.localizedDescription))"
+            statusMessage += " Couldn't add it to the Files app: \(error.localizedDescription)"
         }
     }
 
@@ -932,11 +1029,11 @@ enum UnlockError: Error, LocalizedError {
     var errorDescription: String? {
         switch self {
         case .httpsRequired:
-            return "S3 endpoint must be https:// (ATS / HTTPS-only)."
+            return "The endpoint URL must start with https://."
         case .incompleteS3:
-            return "Fill endpoint, bucket, access key ID, and secret key."
+            return "Enter the endpoint URL, bucket, access key ID and secret access key."
         case .missingLocalPath:
-            return "Local vault path is empty."
+            return "Enter the path to the local vault folder."
         }
     }
 }

@@ -22,6 +22,8 @@ public struct VaultSettings: Codable, Sendable, Equatable {
     public var localVaultPath: String
     /// When true, unlock on launch and reconnect after S3 endpoint comes back.
     public var autoReconnect: Bool
+    /// Keys written by other builds/platforms (e.g. Windows' pathStyle), kept on save.
+    public var extraFields: [String: JSONValue] = [:]
 
     public init(
         storageMode: StorageMode = .s3,
@@ -75,9 +77,10 @@ public struct VaultSettings: Codable, Sendable, Equatable {
         }
     }
 
-    enum CodingKeys: String, CodingKey {
+    enum CodingKeys: String, CodingKey, CaseIterable {
         case storageMode, endpoint, region, bucket, prefix, accessKey, localVaultPath, autoReconnect
     }
+    static let knownKeys = Set(CodingKeys.allCases.map(\.rawValue))
 
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
@@ -94,9 +97,11 @@ public struct VaultSettings: Codable, Sendable, Equatable {
             // Legacy configs: non-empty local path meant local vault.
             storageMode = localVaultPath.isEmpty ? .s3 : .local
         }
+        extraFields = try unknownJSONFields(in: decoder, known: Self.knownKeys)
     }
 
     public func encode(to encoder: Encoder) throws {
+        try encodeUnknownJSONFields(extraFields, to: encoder, known: Self.knownKeys)
         var container = encoder.container(keyedBy: CodingKeys.self)
         try container.encode(storageMode, forKey: .storageMode)
         try container.encode(endpoint, forKey: .endpoint)

@@ -45,23 +45,30 @@ extension VaultSession {
 
         let idData = Data(childDirId.utf8)
         TransferMetrics.beginPut(name: name + "/")
+        // Order matters for resiliency: dir.c9r is what makes the folder visible, so it
+        // goes last. A failure before it leaves only invisible leftovers, which are
+        // removed best effort; a failure on it never leaves a half folder behind.
+        var written: [String] = []
         do {
-            try await withThrowingTaskGroup(of: Void.self) { group in
-                if prepared.shortened {
-                    let nameKey = prepared.folderKeyPrefix + "name.c9s"
-                    let nameData = Data(prepared.encName.utf8)
-                    group.addTask { try await self.store.putObject(key: nameKey, data: nameData) }
-                }
-                let markerKey = prepared.dirMarkerKey
-                let idKey = prepared.dirIdKey
-                let payload = idData
-                group.addTask { try await self.store.putObject(key: markerKey, data: payload) }
-                group.addTask { try await self.store.putObject(key: idKey, data: payload) }
-                try await group.waitForAll()
+            if prepared.shortened {
+                let nameKey = prepared.folderKeyPrefix + "name.c9s"
+                _ = try await store.putObject(key: nameKey, data: Data(prepared.encName.utf8), condition: .ifNoneMatch)
+                written.append(nameKey)
             }
+            // dirid.c9r format is unchanged here (plaintext id) until the cross-platform
+            // spec is confirmed; readers accept plaintext, empty and encrypted forms.
+            try await store.putObject(key: prepared.dirIdKey, data: idData)
+            written.append(prepared.dirIdKey)
+            _ = try await store.putObject(key: prepared.dirMarkerKey, data: idData, condition: .ifNoneMatch)
             TransferMetrics.endPutSuccess(bytes: Int64(idData.count * 2))
         } catch {
+            for key in written {
+                try? await store.deleteObject(key: key)
+            }
             TransferMetrics.endPutFailure(error.localizedDescription)
+            if case ObjectStoreError.preconditionFailed = error {
+                throw VaultError.alreadyExists(name)
+            }
             throw error
         }
 
@@ -82,9 +89,16 @@ extension VaultSession {
     public func createOrOverwriteFile(
         parentDirId: String,
         cleartextName: String,
-        contentsURL: URL
+        contentsURL: URL,
+        condition: WriteCondition = .none,
+        replacing existing: VaultNode? = nil
     ) async throws -> VaultNode {
         let name = cleartextName.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Overwriting a listed file writes to the key it was listed under (it may be an
+        // unpadded name from CryptoMako for Windows), never a recomputed padded key.
+        let inPlace = existing.flatMap { node in
+            node.kind == .file && node.parentDirId == parentDirId && node.cleartextName == name && !node.ciphertextKey.isEmpty ? node : nil
+        }
         guard VaultNameValidator.isValid(name) else {
             throw VaultError.invalidPath(cleartextName)
         }
@@ -115,24 +129,27 @@ extension VaultSession {
 
             let ciphertextKey: String
             let displayCipherName: String
+            var eTag: String?
             let cipherSize = (try? cipherURL.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? 0
-            if prepared.encName.count > config.shorteningThreshold {
+            if let inPlace {
+                ciphertextKey = inPlace.ciphertextKey
+                displayCipherName = inPlace.cipherName
+                // A shortened entry's name.c9s stays as stored (it is authoritative).
+                eTag = try await store.putObject(key: ciphertextKey, from: cipherURL, condition: condition)
+            } else if prepared.encName.count > config.shorteningThreshold {
                 let short = DirLayout.shortenedName(ciphertextFileName: prepared.encName)
                 let folder = prepared.parentPrefix + short + "/"
                 ciphertextKey = folder + "contents.c9r"
                 displayCipherName = short
                 let nameKey = folder + "name.c9s"
                 let nameData = Data(prepared.encName.utf8)
-                let contentKey = ciphertextKey
-                let contentURL = cipherURL
-                try await withThrowingTaskGroup(of: Void.self) { group in
-                    group.addTask { try await self.store.putObject(key: nameKey, data: nameData) }
-                    group.addTask { try await self.store.putObject(key: contentKey, from: contentURL) }
-                    try await group.waitForAll()
-                }
+                // Contents first (conditional), then the name: a listing never shows a
+                // shortened entry whose contents are missing.
+                eTag = try await store.putObject(key: ciphertextKey, from: cipherURL, condition: condition)
+                try await store.putObject(key: nameKey, data: nameData)
             } else {
                 ciphertextKey = prepared.parentPrefix + prepared.encName
-                try await store.putObject(key: ciphertextKey, from: cipherURL)
+                eTag = try await store.putObject(key: ciphertextKey, from: cipherURL, condition: condition)
                 displayCipherName = prepared.encName
             }
             TransferMetrics.endPutSuccess(bytes: cipherSize)
@@ -145,7 +162,7 @@ extension VaultSession {
                 dirId: nil,
                 ciphertextKey: ciphertextKey,
                 size: cipherSize,
-                eTag: nil
+                eTag: eTag
             )
         } catch {
             TransferMetrics.endPutFailure(error.localizedDescription)
@@ -268,11 +285,19 @@ extension VaultSession {
                 parentDirId = id
                 continue
             }
-            let created = try await createDirectory(parentDirId: parentDirId, cleartextName: part)
-            guard let id = created.dirId else {
-                throw VaultError.notADirectory(part)
+            do {
+                let created = try await createDirectory(parentDirId: parentDirId, cleartextName: part)
+                guard let id = created.dirId else {
+                    throw VaultError.notADirectory(part)
+                }
+                parentDirId = id
+            } catch VaultError.alreadyExists {
+                // Someone else created it between our listing and our write: use theirs.
+                guard let theirs = try await list(dirId: parentDirId)
+                    .first(where: { $0.kind == .directory && $0.cleartextName == part })?.dirId
+                else { throw VaultError.alreadyExists(part) }
+                parentDirId = theirs
             }
-            parentDirId = id
         }
         return parentDirId
     }
