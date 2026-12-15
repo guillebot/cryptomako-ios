@@ -44,6 +44,8 @@ extension VaultSession {
         }
 
         let idData = Data(childDirId.utf8)
+        // dirid.c9r: the id encrypted like file content (Cryptomator spec), recovery only.
+        let backupData = try withCryptor { try DirIdBackup.encrypt(dirId: childDirId, cryptor: cryptor) }
         TransferMetrics.beginPut(name: name + "/")
         // Order matters for resiliency: dir.c9r is what makes the folder visible, so it
         // goes last. A failure before it leaves only invisible leftovers, which are
@@ -55,12 +57,10 @@ extension VaultSession {
                 _ = try await store.putObject(key: nameKey, data: Data(prepared.encName.utf8), condition: .ifNoneMatch)
                 written.append(nameKey)
             }
-            // dirid.c9r format is unchanged here (plaintext id) until the cross-platform
-            // spec is confirmed; readers accept plaintext, empty and encrypted forms.
-            try await store.putObject(key: prepared.dirIdKey, data: idData)
+            try await store.putObject(key: prepared.dirIdKey, data: backupData)
             written.append(prepared.dirIdKey)
             _ = try await store.putObject(key: prepared.dirMarkerKey, data: idData, condition: .ifNoneMatch)
-            TransferMetrics.endPutSuccess(bytes: Int64(idData.count * 2))
+            TransferMetrics.endPutSuccess(bytes: Int64(idData.count + backupData.count))
         } catch {
             for key in written {
                 try? await store.deleteObject(key: key)

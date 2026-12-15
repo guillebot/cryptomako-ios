@@ -206,7 +206,11 @@ final class ConflictMoveTests: XCTestCase {
         let (store, session) = try await makeVault()
         let dir = try await session.createDirectory(parentDirId: "", cleartextName: "D")
         let form = try await session.directoryIdBackup(forDirId: dir.dirId!)
-        XCTAssertEqual(form, .plaintext(dir.dirId!), "write path unchanged: plaintext id")
+        XCTAssertEqual(form, .encrypted(dir.dirId!), "writers encrypt the id (Cryptomator spec)")
+        let prefix0 = try DirLayout.ciphertextDirectoryPrefix(prefix: "", cryptor: session.cryptor, dirId: dir.dirId!)
+        store.objects[prefix0 + "dirid.c9r"] = Data(dir.dirId!.utf8)
+        let plain = try await session.directoryIdBackup(forDirId: dir.dirId!)
+        XCTAssertEqual(plain, .plaintext(dir.dirId!), "older CryptoMako plaintext form still reads")
 
         let prefix = try DirLayout.ciphertextDirectoryPrefix(prefix: "", cryptor: session.cryptor, dirId: dir.dirId!)
         store.objects[prefix + "dirid.c9r"] = Data()
