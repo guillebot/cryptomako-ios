@@ -28,6 +28,14 @@ let package = Package(
             ]
         ),
         .testTarget(
+            name: "CryptoMakoIntegrationTests",
+            dependencies: [
+                "CryptoMakoVault",
+                "CryptoMakoS3",
+                "CryptoMakoShared",
+            ]
+        ),
+        .testTarget(
             name: "CryptoMakoVaultTests",
             dependencies: [
                 "CryptoMakoVault",

@@ -1,11 +1,19 @@
 import CryptoMakoS3
+import Foundation
 import XCTest
 
+/// Thread-safe: vault writes PUT several objects concurrently (task groups).
 final class InMemoryStore: ObjectStore, @unchecked Sendable {
-    var objects: [String: Data]
+    private let lock = NSLock()
+    private var storage: [String: Data]
+
+    var objects: [String: Data] {
+        get { lock.lock(); defer { lock.unlock() }; return storage }
+        set { lock.lock(); storage = newValue; lock.unlock() }
+    }
 
     init(objects: [String: Data]) {
-        self.objects = objects
+        self.storage = objects
     }
 
     func getObject(key: String) async throws -> Data {
@@ -38,11 +46,12 @@ final class InMemoryStore: ObjectStore, @unchecked Sendable {
     }
 
     func putObject(key: String, data: Data) async throws {
-        objects[key] = data
+        lock.lock(); storage[key] = data; lock.unlock()
     }
 
     func deleteObject(key: String) async throws {
-        guard objects.removeValue(forKey: key) != nil else {
+        lock.lock(); defer { lock.unlock() }
+        guard storage.removeValue(forKey: key) != nil else {
             throw ObjectStoreError.notFound(key)
         }
     }

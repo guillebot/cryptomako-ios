@@ -73,6 +73,8 @@ xcodebuild -project CryptoMako.xcodeproj -scheme CryptoMako \
   -destination 'platform=iOS Simulator,name=iPhone 16' -configuration Debug build
 ```
 
+Coverage and the S3 integration suites (in-process FakeS3 always; local MinIO opt-in): see [Tests/README.md](Tests/README.md) and `scripts/coverage.sh [--integration] [--files]`.
+
 ## Device run
 
 1. Register App Group `group.net.gschimmel.cryptomako.ios` and bundle IDs on the Apple Developer team `H4K6YW7MQM` (or let Xcode manage automatically).
