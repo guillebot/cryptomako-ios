@@ -160,7 +160,7 @@ struct VaultListView: View {
         .sheet(isPresented: $showAddVault) {
             AddVaultView()
         }
-        .confirmationDialog(LeaveNoTracesText.confirmTitle, isPresented: $confirmLockAll, titleVisibility: .visible) {
+        .confirmationDialog(LeaveNoTracesText.confirmTitle(vaultName: list.unlockedNoTracesVaults.map(\.profile.name).joined(separator: "”, “")), isPresented: $confirmLockAll, titleVisibility: .visible) {
             Button(LeaveNoTracesText.confirmButton, role: .destructive) {
                 Task { await list.lockAll() }
             }
@@ -215,36 +215,34 @@ struct VaultDetailView: View {
     @EnvironmentObject private var list: VaultListModel
     @State private var keyBackupFolder: URL?
     @State private var confirmLockAndClear = false
-    @State private var unsyncedWarning: UnsyncedWork?
+    @State private var pendingCount: Int?
+    @State private var waitingForUploads = false
 
-    /// Poll until the running transfers finish (or 10 minutes), then lock and clear if
-    /// nothing unsynced remains.
-    private func waitThenLockAndClear() async {
-        model.statusMessage = "Waiting for unsynced changes to be saved…"
-        for _ in 0..<300 {
-            try? await Task.sleep(for: .seconds(2))
-            let work = await model.unsyncedWork()
-            if work.isEmpty {
-                await model.lock()
-                return
-            }
-            if work.stagedShareImports > 0 { break }
-        }
-        let work = await model.unsyncedWork()
-        if !work.isEmpty {
-            model.statusMessage = "Not locked: \(work.reasons.joined(separator: "; ")). Nothing was deleted."
+    /// Manual Lock with "Leave no traces when locked": confirm (lists what is erased),
+    /// then wait up to 45 s for uploads. If changes are still pending, ask: Keep Waiting,
+    /// Lock Without Erasing, or Cancel.
+    private func lockAfterConfirmation() async {
+        waitingForUploads = true
+        model.statusMessage = "Locking: waiting for uploads to finish…"
+        let done = await model.waitForUploads()
+        waitingForUploads = false
+        if done {
+            await model.lock()
+        } else {
+            model.statusMessage = "Some changes haven't finished uploading."
+            pendingCount = await model.pendingChangeCount()
         }
     }
 
-    /// Manual Lock with "Leave no traces when locked": warn and stop if unsynced changes
-    /// exist (never lose them silently), otherwise ask for confirmation.
-    private func prepareNoTracesLock() async {
-        let work = await model.unsyncedWork()
-        if work.isEmpty {
-            confirmLockAndClear = true
-        } else {
-            unsyncedWarning = work
+    private func keepWaiting() async {
+        waitingForUploads = true
+        model.statusMessage = "Waiting for uploads to finish…"
+        while await model.pendingChangeCount() > 0 {
+            try? await Task.sleep(for: .seconds(2))
+            if !model.isUnlocked { waitingForUploads = false; return }
         }
+        waitingForUploads = false
+        await model.lock()
     }
 
     var body: some View {
@@ -259,31 +257,23 @@ struct VaultDetailView: View {
         .navigationTitle(model.profile.name)
         .navigationBarTitleDisplayMode(.inline)
         .onAppear { list.noteActive(model.id) }
-        .confirmationDialog(LeaveNoTracesText.confirmTitle, isPresented: $confirmLockAndClear, titleVisibility: .visible) {
+        .confirmationDialog(LeaveNoTracesText.confirmTitle(vaultName: model.profile.name), isPresented: $confirmLockAndClear, titleVisibility: .visible) {
             Button(LeaveNoTracesText.confirmButton, role: .destructive) {
-                Task { await model.lock() }
+                Task { await lockAfterConfirmation() }
             }
             Button("Cancel", role: .cancel) {}
         } message: {
             Text(LeaveNoTracesText.confirmMessage)
         }
-        .alert(LeaveNoTracesText.unsyncedTitle, isPresented: Binding(
-            get: { unsyncedWarning != nil },
-            set: { if !$0 { unsyncedWarning = nil } }
-        ), presenting: unsyncedWarning) { work in
-            if work.stagedShareImports == 0 {
-                Button("Wait, Then Lock and Clear") {
-                    Task { await waitThenLockAndClear() }
-                }
-            }
+        .alert(
+            LeaveNoTracesText.pendingTitle(count: pendingCount ?? 0, vaultName: model.profile.name),
+            isPresented: Binding(get: { pendingCount != nil }, set: { if !$0 { pendingCount = nil } })
+        ) {
+            Button(LeaveNoTracesText.keepWaiting) { Task { await keepWaiting() } }
+            Button(LeaveNoTracesText.lockWithoutErasing) { Task { await model.lockWithoutErasing() } }
             Button("Cancel", role: .cancel) {}
-        } message: { work in
-            let reasons = work.reasons.joined(separator: "; ")
-            if work.stagedShareImports > 0 {
-                Text("“\(model.profile.name)” stays unlocked: \(reasons). They're imported while this vault is unlocked; after that, lock again. Nothing was deleted.")
-            } else {
-                Text("“\(model.profile.name)” stays unlocked for now: \(reasons). Wait, Then Lock and Clear locks it once they're saved. Nothing was deleted.")
-            }
+        } message: {
+            Text(LeaveNoTracesText.pendingMessage)
         }
         .toolbar {
             if case .browsing = model.phase {
@@ -302,7 +292,7 @@ struct VaultDetailView: View {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Lock") {
                         if model.leavesNoTraces {
-                            Task { await prepareNoTracesLock() }
+                            confirmLockAndClear = true
                         } else {
                             Task { await model.lock() }
                         }
@@ -486,7 +476,7 @@ struct VaultOptionsSection: View {
         } header: {
             Text("Vault")
         } footer: {
-            Text("\(LeaveNoTracesText.settingLabel): \(LeaveNoTracesText.settingFooter)\n\nLocking removes this vault from the Files app, and iOS deletes its downloaded copies. Unlocking adds it back. With Keep in Files off, the Files app can open this vault only after you unlock it here since the device last restarted. Back Up Vault Key copies the two key files without decrypting them and works while locked.")
+            Text("\(LeaveNoTracesText.settingLabel): \(LeaveNoTracesText.settingHelp)\n\nLocking removes this vault from the Files app, and iOS deletes its downloaded copies. Unlocking adds it back. With Keep in Files off, the Files app can open this vault only after you unlock it here since the device last restarted. Back Up Vault Key copies the two key files without decrypting them and works while locked.")
         }
         .alert("Rename Vault", isPresented: $showRename) {
             TextField("Name", text: $newName)

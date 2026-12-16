@@ -314,6 +314,8 @@ final class VaultListModel: ObservableObject {
     /// Launch: clear every vault with the setting on (none is unlocked yet) and any
     /// clear postponed earlier. Vaults with unsynced changes stay postponed.
     func launchTraceSweep() async {
+        // Snapshots from builds <= 109 stored cleartext folder names: hash them now.
+        ChangeTrackingStore.migrateAllSnapshots(in: AppIdentifiers.fileProviderChangesDirectory)
         BackupExclusion.applyForNoTracesVaults(store: store)
         let pending = PendingTraceClears.load()
         for profile in TraceCleaner.launchSweepCandidates(store: store, pending: pending) {
@@ -354,6 +356,12 @@ final class VaultListModel: ObservableObject {
     /// Lock every vault (each removes only its own Files location).
     func lockAll() async {
         for vault in vaults {
+            // Manual lock of a no-traces vault: wait up to 45 s for uploads; if still
+            // pending, lock without erasing (changes kept, erase retried later).
+            if vault.leavesNoTraces, vault.isUnlocked, !(await vault.waitForUploads()) {
+                await vault.lockWithoutErasing()
+                continue
+            }
             await vault.lock()
         }
     }

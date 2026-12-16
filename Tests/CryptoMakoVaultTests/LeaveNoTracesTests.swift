@@ -1,5 +1,6 @@
 import Foundation
 import Testing
+@testable import CryptoMakoVault
 @testable import CryptoMakoShared
 
 /// Fake File Provider domains: records removals, reports pending items.
@@ -244,7 +245,45 @@ struct LeaveNoTracesTests {
 
     @Test func uiTextMatchesSpec() {
         #expect(LeaveNoTracesText.settingLabel == "Leave no traces when locked")
-        #expect(LeaveNoTracesText.confirmButton == "Lock and clear")
-        #expect(LeaveNoTracesText.confirmMessage.contains("Downloaded and cached files"))
+        #expect(LeaveNoTracesText.confirmButton == "Lock and Erase")
+        #expect(LeaveNoTracesText.confirmTitle(vaultName: "Docs") == "Lock “Docs” and erase it from this device?")
+        for item in LeaveNoTracesText.erasedItems { #expect(LeaveNoTracesText.confirmMessage.contains(item)) }
+        #expect(LeaveNoTracesText.confirmMessage.contains("Not reachable:"))
+        #expect(LeaveNoTracesText.settingHelp.contains(LeaveNoTracesText.limitsNote))
+        #expect(LeaveNoTracesText.uploadWait == 45)
+        #expect(LeaveNoTracesText.pendingTitle(count: 1, vaultName: "Docs") == "1 change in “Docs” haven't finished uploading")
+    }
+}
+
+@Suite("Snapshot names are hashed")
+struct SnapshotHashTests {
+    @Test func folderNamesAreStoredHashedAndOldSnapshotsMigrate() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("snap-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let folder = VaultNode(cleartextName: "Tax Returns", kind: .directory, cipherName: "ABC.c9r", parentDirId: "", dirId: "DIR1", ciphertextKey: "d/xx/ABC/dir.c9r", size: nil, eTag: nil)
+        let version = ListingSnapshot.version(of: folder)
+        #expect(!version.contains("Tax Returns"))
+        #expect(version.contains("|h1:"))
+        var renamed = folder
+        renamed.cleartextName = "Taxes"
+        #expect(ListingSnapshot.version(of: renamed) != version)
+
+        // Old-format file with a cleartext folder name.
+        let old: [String: Any] = ["generation": 1, "recent": [""], "folders": ["": ["entries": ["d:/DIR1": "d/xx/ABC/dir.c9r|Tax Returns", "f:/FILE.c9r": "k|etag|5"]]]]
+        let file = dir.appendingPathComponent("changes-cryptomako.ios.aaa.json")
+        try JSONSerialization.data(withJSONObject: old).write(to: file)
+        #expect(ChangeTrackingStore.migrateAllSnapshots(in: dir) == 1)
+        let text = String(decoding: try Data(contentsOf: file), as: UTF8.self)
+        #expect(!text.contains("Tax Returns"))
+        #expect(text.contains(ListingSnapshot.hashedName("Tax Returns")))
+        #expect(text.contains("k|etag|5"))
+        #expect(ChangeTrackingStore.migrateAllSnapshots(in: dir) == 0)
+
+        // Loading through the store migrates too, and the migrated version equals the new one.
+        try JSONSerialization.data(withJSONObject: old).write(to: file)
+        let loaded = ChangeTrackingStore(directory: dir, domain: "cryptomako.ios.aaa").load()
+        #expect(loaded.folders[""]?.entries["d:/DIR1"] == version)
+        #expect(!String(decoding: try Data(contentsOf: file), as: UTF8.self).contains("Tax Returns"))
     }
 }

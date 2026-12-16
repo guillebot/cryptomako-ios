@@ -359,13 +359,51 @@ public enum PendingTraceClears {
     }
 }
 
-/// User-facing text, kept together so other platforms can match it.
+/// User-facing text, kept together so other platforms can match it. Follows the
+/// Mac 1.2.10 wording (LeaveNoTraces) where it applies to iOS.
 public enum LeaveNoTracesText {
     public static let settingLabel = "Leave no traces when locked"
-    public static let settingFooter = "When this vault locks, CryptoMako deletes the files it downloaded or cached on this device: copies in the Files app, folder listings that include file names, previews, temporary files, and files shared to this vault. The files are deleted; iOS already encrypts the device's storage, so CryptoMako doesn't overwrite them. Copies you saved or exported to other apps aren't controlled by CryptoMako. This vault's connection settings and its saved secret key and password stay on this device, and nothing in the bucket is deleted. While this is on, “Keep in Files after CryptoMako closes” stays off, and this vault's local files are left out of device and iCloud backups."
+
+    public static let settingHelp = """
+        When this vault locks (Lock, or when CryptoMako leaves the foreground), CryptoMako waits for         changes to finish uploading, then erases what this vault left on this device: downloaded copies         in the Files app, the Files app's folder listings for this vault, cached folder listings,         temporary files, transfer history and files shared to this vault. Its caches are also kept out         of device and iCloud backups. Nothing is deleted from the bucket. \(limitsNote)         The files are deleted; iOS already encrypts the device's storage, so CryptoMako doesn't         overwrite them. This vault's connection settings and its saved secret key and password stay on         this device. While this is on, “Keep in Files after CryptoMako closes” stays off.
+        """
+
+    /// What the Lock confirmation lists.
+    public static let erasedItems: [String] = [
+        "Downloaded copies of this vault's files in the Files app",
+        "The Files app's folder listings for this vault",
+        "Cached folder listings, temporary files and transfer history",
+        "Files shared to this vault that were already imported",
+    ]
+
+    /// Short "what it can't reach" note.
+    public static let limitsNote = """
+        Not reachable: copies already opened, shared or exported to other apps; device or iCloud         backups made while files were downloaded; swap.
+        """
+
     public static let keepInFilesDisabledNote = "Off while “Leave no traces when locked” is on."
-    public static let confirmTitle = "Lock and clear this vault?"
-    public static let confirmMessage = "Downloaded and cached files for this vault on this device will be deleted, including its copies in the Files app. Nothing in the bucket is deleted."
-    public static let confirmButton = "Lock and clear"
-    public static let unsyncedTitle = "Some changes aren't saved to the bucket yet"
+
+    public static func confirmTitle(vaultName: String) -> String {
+        "Lock “\(vaultName)” and erase it from this device?"
+    }
+
+    public static let confirmMessage = "This erases:\n"
+        + erasedItems.map { "• " + $0 }.joined(separator: "\n")
+        + "\n\nChanges still uploading are waited for first, never dropped. Nothing is deleted from the bucket.\n\n"
+        + limitsNote
+
+    public static let confirmButton = "Lock and Erase"
+
+    public static func pendingTitle(count: Int, vaultName: String) -> String {
+        let changes = count == 1 ? "1 change" : (count > 1 ? "\(count) changes" : "Some changes")
+        return "\(changes) in “\(vaultName)” haven't finished uploading"
+    }
+
+    public static let pendingMessage = "“Leave no traces when locked” erases this vault's files from this device. "
+        + "Keep waiting for the uploads, or lock without erasing (the changes stay on this device and upload after you unlock)."
+    public static let keepWaiting = "Keep Waiting"
+    public static let lockWithoutErasing = "Lock Without Erasing"
+
+    /// Manual Lock waits this long for uploads before asking.
+    public static let uploadWait: TimeInterval = 45
 }

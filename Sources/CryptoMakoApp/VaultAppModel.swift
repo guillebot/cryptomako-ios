@@ -286,6 +286,11 @@ final class VaultAppModel: ObservableObject, Identifiable {
     }
 
     func unlock() async {
+        // A postponed erase (automatic lock with unsynced changes, or "Lock Without
+        // Erasing"): erase now if the changes are saved, before the vault unlocks again.
+        if !isUnlocked, PendingTraceClears.load().contains(profile.id) {
+            await retryDeferredClear()
+        }
         phase = .unlocking
         statusMessage = "Unlocking…"
         previewText = nil
@@ -367,6 +372,41 @@ final class VaultAppModel: ObservableObject, Identifiable {
         if leavesNoTraces {
             await clearTracesIfSafe()
         }
+    }
+
+    /// Count of this vault's changes not yet uploaded (0 = nothing pending).
+    func pendingChangeCount() async -> Int {
+        let work = await unsyncedWork()
+        var n = work.pendingFileProviderItems + work.stagedShareImports
+        if work.appTransferActive || work.pendingUnknown { n = max(n, 1) }
+        return n
+    }
+
+    /// Manual Lock: wait up to 45 s for uploads to finish. True when nothing is pending.
+    func waitForUploads(timeout: TimeInterval = LeaveNoTracesText.uploadWait) async -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while true {
+            if await pendingChangeCount() == 0 { return true }
+            if Date() >= deadline { return false }
+            try? await Task.sleep(for: .seconds(1))
+        }
+    }
+
+    /// "Lock Without Erasing": lock this vault in the app but keep its local copies
+    /// (unsynced changes stay on this device and upload after the next unlock). The
+    /// erase is retried at the next launch or unlock.
+    func lockWithoutErasing() async {
+        // A running backup keeps going: its files still upload, and the postponed erase
+        // waits for it.
+        session = nil
+        nodes = []
+        pathStack = []
+        previewText = nil
+        previewTitle = nil
+        phase = .locked
+        AppUnlockMarker.clear(vaultID: profile.id)
+        PendingTraceClears.add(profile.id)
+        statusMessage = "Locked without erasing. This vault's local copies stay on this device; unsynced changes upload after you unlock. CryptoMako erases them at the next launch or unlock once they're saved."
     }
 
     /// Automatic lock for a vault with "Leave no traces when locked" (the app left the
