@@ -107,6 +107,17 @@ public enum BackupExclusion {
     }
 }
 
+/// Which registered Files locations to remove before (re-)adding a vault's own domain:
+/// that domain itself (re-added fresh) and orphans no vault claims. Never a domain
+/// another vault on this device claims, and never anything outside this app's prefix.
+public enum FilesDomainPlan {
+    public static func toRemoveBeforeAdding(ownID: String, registered: [String], claimed: Set<String>) -> [String] {
+        registered.filter { id in
+            id.hasPrefix(VaultProfilesStore.domainPrefix) && (id == ownID || !claimed.contains(id))
+        }
+    }
+}
+
 /// The File Provider domains, behind a protocol so tests can fake them.
 public protocol FileProviderDomainManaging: Sendable {
     /// Identifiers of the domains currently registered by this app.

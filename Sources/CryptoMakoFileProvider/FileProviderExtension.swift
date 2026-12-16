@@ -3,7 +3,9 @@ import CryptoMakoShared
 import FileProvider
 import Foundation
 import UniformTypeIdentifiers
+#if canImport(UIKit)
 import UIKit
+#endif
 import CryptoMakoS3
 
 /// Replicated File Provider over a Cryptomator format-8 vault on **remote** S3.
@@ -23,6 +25,13 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
     required init(domain: NSFileProviderDomain) {
         self.domain = domain
         self.index = VaultIndex(domainIdentifier: domain.identifier.rawValue)
+        super.init()
+    }
+
+    /// Tests: serve a domain from an injected index (fake unlock, scratch snapshots).
+    init(domain: NSFileProviderDomain, index: VaultIndex) {
+        self.domain = domain
+        self.index = index
         super.init()
     }
 
@@ -396,8 +405,18 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
 
     /// Device display name for conflict copies.
     static func deviceName() -> String {
-        ConflictName.sanitizeDevice(UIDevice.current.name)
+        if let deviceNameOverride { return ConflictName.sanitizeDevice(deviceNameOverride) }
+        #if canImport(UIKit)
+        return ConflictName.sanitizeDevice(UIDevice.current.name)
+        #else
+        return ConflictName.sanitizeDevice(ProcessInfo.processInfo.hostName)
+        #endif
     }
+
+    /// Tests only: fixed device name for conflict copies.
+    nonisolated(unsafe) static var deviceNameOverride: String?
+    /// Tests only: record change signals instead of asking fileproviderd.
+    nonisolated(unsafe) static var changeSignalOverride: ((NSFileProviderDomain) async -> Void)?
 
     /// The ETag a file version was built from (nil when unknown).
     static func eTag(from version: NSFileProviderItemVersion) -> String? {
@@ -420,6 +439,10 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
 
     /// Ask the system to re-run change enumeration (conflict copies, renames).
     static func signalChanges(domain: NSFileProviderDomain) async {
+        if let changeSignalOverride {
+            await changeSignalOverride(domain)
+            return
+        }
         guard let manager = NSFileProviderManager(for: domain) else { return }
         try? await manager.signalEnumerator(for: .workingSet)
     }

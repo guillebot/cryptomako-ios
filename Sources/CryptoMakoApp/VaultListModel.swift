@@ -222,8 +222,10 @@ final class VaultListModel: ObservableObject {
             throw ExplainedError(S3ErrorExplainer.humanReadable(error, bucket: settings.isLocal ? nil : settings.bucket))
         }
 
-        let domainID = settings.isLocal ? nil : session.config.jti.flatMap { $0.isEmpty ? nil : AppIdentifiers.domainIdentifier(jti: $0) }
-        if let domainID, let other = store.profiles.first(where: { $0.domainIdentifier == domainID }) {
+        // Already on this device (locked or not): refuse before saving credentials or
+        // touching any Files location.
+        let domainID = VaultProfilesStore.filesDomainIdentifier(jti: session.config.jti, isLocal: settings.isLocal)
+        if let other = store.existingVault(domainIdentifier: domainID, settings: settings) {
             throw VaultListError.duplicate(other.name)
         }
         let profile = VaultProfile(name: name, settings: settings, domainIdentifier: domainID)

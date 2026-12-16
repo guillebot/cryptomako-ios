@@ -1117,11 +1117,12 @@ final class VaultAppModel: ObservableObject, Identifiable {
         do {
             let existing = (try? await NSFileProviderManager.domains()) ?? []
             let claimed = Set(list?.store.profiles.compactMap(\.domainIdentifier) ?? [])
-            for d in existing where d.identifier.rawValue.hasPrefix(VaultProfilesStore.domainPrefix) {
-                // Re-add our own domain fresh; drop orphans no vault claims. Never touch other vaults.
-                if d.identifier.rawValue == id || !claimed.contains(d.identifier.rawValue) {
-                    try? await NSFileProviderManager.remove(d)
-                }
+            // Re-add our own domain fresh; drop orphans no vault claims. Never touch other vaults.
+            let removable = Set(FilesDomainPlan.toRemoveBeforeAdding(
+                ownID: id, registered: existing.map(\.identifier.rawValue), claimed: claimed
+            ))
+            for d in existing where removable.contains(d.identifier.rawValue) {
+                try? await NSFileProviderManager.remove(d)
             }
             try await NSFileProviderManager.add(domain)
             registeredDomainID = id
