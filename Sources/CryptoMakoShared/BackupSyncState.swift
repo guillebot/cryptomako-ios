@@ -52,6 +52,7 @@ public struct BackupSyncState: Codable, Equatable, Sendable {
             )
             let data = try JSONEncoder().encode(self)
             try data.write(to: url, options: .atomic)
+            BackupExclusion.applyForNoTracesVaults(store: VaultProfilesStore.load())
         } catch {
             // Best-effort; never fail a sync because the index could not persist.
         }

@@ -26,6 +26,8 @@ public struct VaultProfile: Codable, Equatable, Identifiable, Sendable {
     public var finderName: String?
     /// "Keep in Files after CryptoMako closes". nil = on (the behavior before 106).
     public var keepInFilesWhenAppCloses: Bool?
+    /// "Leave no traces when locked". nil/false = off.
+    public var leaveNoTracesWhenLocked: Bool?
     /// Keys from a newer build, kept so saving here doesn't drop them.
     public var extraFields: [String: JSONValue] = [:]
 
@@ -62,7 +64,10 @@ public struct VaultProfile: Codable, Equatable, Identifiable, Sendable {
         return "CryptoMako - \(base)"
     }
 
-    public var staysInFilesWhenAppCloses: Bool { keepInFilesWhenAppCloses ?? true }
+    /// Leave no traces forces "Keep in Files after CryptoMako closes" off.
+    public var staysInFilesWhenAppCloses: Bool { leavesNoTracesWhenLocked ? false : (keepInFilesWhenAppCloses ?? true) }
+
+    public var leavesNoTracesWhenLocked: Bool { leaveNoTracesWhenLocked ?? false }
 
     /// Keychain account for the S3 secret key.
     public var secretKeyAccount: String {
@@ -551,7 +556,7 @@ func encodeUnknownJSONFields(_ extra: [String: JSONValue], to encoder: Encoder, 
 
 extension VaultProfile {
     enum CodingKeys: String, CodingKey, CaseIterable {
-        case id, name, settings, domainIdentifier, usesLegacyStorage, addedAt, finderName, keepInFilesWhenAppCloses
+        case id, name, settings, domainIdentifier, usesLegacyStorage, addedAt, finderName, keepInFilesWhenAppCloses, leaveNoTracesWhenLocked
     }
     static let knownKeys = Set(CodingKeys.allCases.map(\.rawValue))
 
@@ -568,6 +573,7 @@ extension VaultProfile {
         addedAt = Date(timeIntervalSince1970: (added ?? Date(timeIntervalSince1970: 0)).timeIntervalSince1970.rounded(.down))
         finderName = try? c.decodeIfPresent(String.self, forKey: .finderName)
         keepInFilesWhenAppCloses = try? c.decodeIfPresent(Bool.self, forKey: .keepInFilesWhenAppCloses)
+        leaveNoTracesWhenLocked = try? c.decodeIfPresent(Bool.self, forKey: .leaveNoTracesWhenLocked)
         extraFields = try unknownJSONFields(in: decoder, known: Self.knownKeys)
     }
 
@@ -582,6 +588,7 @@ extension VaultProfile {
         try c.encode(addedAt, forKey: .addedAt)
         try c.encodeIfPresent(finderName, forKey: .finderName)
         try c.encodeIfPresent(keepInFilesWhenAppCloses, forKey: .keepInFilesWhenAppCloses)
+        try c.encodeIfPresent(leaveNoTracesWhenLocked, forKey: .leaveNoTracesWhenLocked)
     }
 }
 

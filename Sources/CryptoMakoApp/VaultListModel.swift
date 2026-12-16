@@ -47,9 +47,14 @@ final class VaultListModel: ObservableObject {
     @Published private(set) var activeVaultID: String?
 
     private let storeURL: URL?
+    /// File Provider domains used by "Leave no traces when locked".
+    let traceDomains: any FileProviderDomainManaging
+    /// Shown after an automatic lock had to postpone clearing a vault's local copies.
+    @Published var deferredClearNotice: String?
 
-    init(storeURL: URL? = VaultProfilesStore.defaultURL) {
+    init(storeURL: URL? = VaultProfilesStore.defaultURL, traceDomains: any FileProviderDomainManaging = SystemFileProviderDomains()) {
         self.storeURL = storeURL
+        self.traceDomains = traceDomains
         var loaded = VaultProfilesStore()
         var problem: String?
         var unreadable: VaultProfilesStore.UnreadableStoreError?
@@ -78,8 +83,11 @@ final class VaultListModel: ObservableObject {
         Task {
             await self.adoptLegacyDomainIfNeeded()
             await self.renameFilesDomainsIfNeeded()
+            // "Leave no traces when locked": a fresh launch starts locked, so clear every
+            // such vault now (covers a crash or kill that skipped the lock). Before auto-unlock.
+            await self.launchTraceSweep()
+            await self.unlockOnLaunch()
         }
-        Task { await self.unlockOnLaunch() }
     }
 
     /// The user chose Start Over after an unreadable vault list: the file stays backed up,
@@ -106,7 +114,10 @@ final class VaultListModel: ObservableObject {
             unreadableStore = nil
             vaults = result.store.profiles.map { VaultAppModel(profile: $0, list: self) }
             reloadBackupSources()
-            Task { await self.unlockOnLaunch() }
+            Task {
+                await self.launchTraceSweep()
+                await self.unlockOnLaunch()
+            }
         } catch let error as VaultProfilesStore.UnreadableStoreError {
             unreadableStore = error
         } catch {
@@ -292,6 +303,52 @@ final class VaultListModel: ObservableObject {
             let domain = NSFileProviderDomain(identifier: NSFileProviderDomainIdentifier(identifier), displayName: name)
             try? await NSFileProviderManager.add(domain)
         }
+    }
+
+    // MARK: Leave no traces when locked
+
+    func noteDeferredClear(vaultName: String, reasons: [String]) {
+        deferredClearNotice = "“\(vaultName)” is locked, but its local copies stay on this device until its unsynced changes are saved (\(reasons.joined(separator: "; "))). CryptoMako deletes them after that, or at the next launch if they're saved by then."
+    }
+
+    /// Launch: clear every vault with the setting on (none is unlocked yet) and any
+    /// clear postponed earlier. Vaults with unsynced changes stay postponed.
+    func launchTraceSweep() async {
+        BackupExclusion.applyForNoTracesVaults(store: store)
+        let pending = PendingTraceClears.load()
+        for profile in TraceCleaner.launchSweepCandidates(store: store, pending: pending) {
+            guard let vault = vault(id: profile.id), !vault.isUnlocked else { continue }
+            if !profile.leavesNoTracesWhenLocked {
+                PendingTraceClears.remove(profile.id)
+                continue
+            }
+            await vault.clearTracesIfSafe(launch: true)
+        }
+        // Pending ids of vaults that no longer exist.
+        let known = Set(store.profiles.map(\.id))
+        PendingTraceClears.save(PendingTraceClears.load().intersection(known))
+    }
+
+    /// The app left the foreground: vaults with the setting on lock and clear (the
+    /// pre-setting is the consent). Other vaults are unchanged.
+    func lockNoTracesVaultsOnBackground() async {
+        for vault in vaults where vault.leavesNoTraces && vault.isUnlocked {
+            await vault.lockAutomaticallyForNoTraces()
+        }
+    }
+
+    /// Back in the foreground, or after transfers: retry postponed clears.
+    func retryDeferredClears() async {
+        guard !PendingTraceClears.load().isEmpty else { return }
+        for vault in vaults {
+            await vault.retryDeferredClear()
+        }
+        if PendingTraceClears.load().isEmpty { deferredClearNotice = nil }
+    }
+
+    /// Unlocked vaults with the setting on (Lock All asks once for these).
+    var unlockedNoTracesVaults: [VaultAppModel] {
+        vaults.filter { $0.leavesNoTraces && $0.isUnlocked }
     }
 
     /// Lock every vault (each removes only its own Files location).

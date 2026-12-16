@@ -314,6 +314,7 @@ public enum TransferMetrics {
             )
             let data = try JSONEncoder().encode(snap)
             try data.write(to: url, options: .atomic)
+            BackupExclusion.applyForNoTracesVaults(store: VaultProfilesStore.load())
         } catch {
             // Best-effort; never fail vault I/O because metrics could not persist.
         }

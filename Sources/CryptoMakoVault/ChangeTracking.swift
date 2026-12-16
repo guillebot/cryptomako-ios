@@ -1,5 +1,6 @@
 import CryptoKit
 import CryptoMakoS3
+import CryptoMakoShared
 import Foundation
 
 // File Provider change tracking without an S3 change feed.
@@ -117,6 +118,7 @@ public struct ChangeTrackingState: Codable, Equatable, Sendable {
 public final class ChangeTrackingStore: @unchecked Sendable {
     public static let maxFolders = 200
     private let fileURL: URL?
+    private let domain: String
     private let lock = NSLock()
     private var cached: ChangeTrackingState?
 
@@ -124,6 +126,7 @@ public final class ChangeTrackingStore: @unchecked Sendable {
     public init(directory: URL?, domain: String) {
         let safe = domain.replacingOccurrences(of: "/", with: "_")
         fileURL = directory?.appendingPathComponent("changes-\(safe).json")
+        self.domain = domain
     }
 
     public func load() -> ChangeTrackingState {
@@ -156,8 +159,18 @@ public final class ChangeTrackingStore: @unchecked Sendable {
             try? FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
             if let data = try? JSONEncoder().encode(state) {
                 try? data.write(to: fileURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+                excludeFromBackupIfNoTraces(fileURL)
             }
         }
+    }
+
+    /// "Leave no traces when locked": this vault's snapshots (cleartext folder names,
+    /// ciphertext keys, ETags) stay out of device and iCloud backups. An atomic write
+    /// replaces the file, so the flag is re-applied after every write.
+    private func excludeFromBackupIfNoTraces(_ fileURL: URL) {
+        guard case .profile(let profile) = VaultProfilesStore.resolve(domainIdentifier: domain), profile.leavesNoTracesWhenLocked else { return }
+        BackupExclusion.exclude(fileURL)
+        BackupExclusion.exclude(fileURL.deletingLastPathComponent())
     }
 }
 

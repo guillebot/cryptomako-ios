@@ -166,6 +166,85 @@ final class VaultAppModel: ObservableObject, Identifiable {
         }
     }
 
+    /// "Leave no traces when locked" (default off). Turning it on also stores
+    /// "Keep in Files after CryptoMako closes" = off.
+    func setLeaveNoTraces(_ on: Bool) {
+        var updated = profile
+        updated.leaveNoTracesWhenLocked = on
+        if on { updated.keepInFilesWhenAppCloses = false }
+        do {
+            try list?.persist(updated)
+            profile = updated
+            BackupExclusion.applyForNoTracesVaults(store: list?.store)
+        } catch {
+            lastError = error.localizedDescription
+            statusMessage = "Couldn't save: \(error.localizedDescription)"
+        }
+    }
+
+    // MARK: - Leave no traces when locked
+
+    enum TraceClearOutcome: Equatable {
+        /// Setting off: nothing extra to do.
+        case notApplicable
+        case cleared
+        /// Unsynced changes: locked in the app, local copies kept until the changes are saved.
+        case deferred(UnsyncedWork)
+    }
+
+    var leavesNoTraces: Bool { profile.leavesNoTracesWhenLocked }
+
+    private var appTransferActive: Bool { isBusy || backupActive }
+
+    /// Unsynced local work for this vault (share imports waiting, Files uploads pending,
+    /// an app transfer running).
+    func unsyncedWork() async -> UnsyncedWork {
+        let domains = list?.traceDomains ?? SystemFileProviderDomains()
+        return await TraceCleaner.unsyncedWork(
+            profile: profile,
+            includeUnassignedShares: list?.activeVault?.id == profile.id,
+            appTransferActive: appTransferActive,
+            domains: domains
+        )
+    }
+
+    /// Clear this vault's local artifacts if nothing unsynced would be lost.
+    @discardableResult
+    func clearTracesIfSafe(launch: Bool = false) async -> TraceClearOutcome {
+        let pending = PendingTraceClears.load()
+        guard leavesNoTraces || pending.contains(profile.id) else { return .notApplicable }
+        let work = await unsyncedWork()
+        guard work.isEmpty else {
+            PendingTraceClears.add(profile.id)
+            var message = "Locked. Local copies of this vault stay on this device until its unsynced changes are saved: \(work.reasons.joined(separator: "; "))."
+            if work.stagedShareImports > 0 {
+                message += " Shared files are imported the next time you unlock this vault."
+            }
+            statusMessage = message
+            list?.noteDeferredClear(vaultName: profile.name, reasons: work.reasons)
+            return .deferred(work)
+        }
+        let othersBusy = list?.vaults.contains { $0.id != profile.id && ($0.isBusy || $0.backupActive) } ?? false
+        let domains = list?.traceDomains ?? SystemFileProviderDomains()
+        let report = await TraceCleaner.clear(
+            profile: profile,
+            store: list?.store ?? VaultProfilesStore(profiles: [profile]),
+            includeUnassignedShares: list?.activeVault?.id == profile.id,
+            removeTemps: !othersBusy && !appTransferActive,
+            tempMinimumAge: launch ? 0 : TraceCleaner.tempMinimumAge,
+            domains: domains
+        )
+        await removeFileProviderDomains()
+        PendingTraceClears.remove(profile.id)
+        if report.failures.isEmpty {
+            statusMessage = "Locked. Local copies of this vault were deleted from this device."
+        } else {
+            statusMessage = "Locked. Some local copies couldn't be deleted: \(report.failures.joined(separator: "; "))"
+            PendingTraceClears.add(profile.id)
+        }
+        return .cleared
+    }
+
     /// "Unlock when the app opens" (per-vault auto-connect; stored as `autoReconnect`).
     func setUnlockOnLaunch(_ on: Bool) {
         settings.autoReconnect = on
@@ -279,8 +358,46 @@ final class VaultAppModel: ObservableObject, Identifiable {
         // 3) Scrub open/preview temps (secrets stay in Keychain).
         Self.scrubOpenTemps()
         // 4) Unregister Files domain and await so Lock is durable before return.
-        await removeFileProviderDomains()
+        //    "Leave no traces" checks for unsynced Files changes first and then removes
+        //    the domain with .removeAll (clearTracesIfSafe), so skip the plain removal.
+        if !leavesNoTraces {
+            await removeFileProviderDomains()
+        }
         statusMessage = "Locked."
+        if leavesNoTraces {
+            await clearTracesIfSafe()
+        }
+    }
+
+    /// Automatic lock for a vault with "Leave no traces when locked" (the app left the
+    /// foreground). The pre-setting is the consent: no dialog. A transfer still running
+    /// finishes first; the clear waits for it.
+    func lockAutomaticallyForNoTraces() async {
+        guard leavesNoTraces, isUnlocked else { return }
+        if backupActive || isBusy {
+            session = nil
+            nodes = []
+            pathStack = []
+            previewText = nil
+            previewTitle = nil
+            phase = .locked
+            AppUnlockMarker.clear(vaultID: profile.id)
+            PendingTraceClears.add(profile.id)
+            statusMessage = "Locked. Local copies of this vault are deleted once the running upload or backup finishes."
+            list?.noteDeferredClear(vaultName: profile.name, reasons: ["an upload or backup is still running"])
+            return
+        }
+        await lock()
+    }
+
+    /// Retry a deferred clear (transfer finished, app back in foreground, launch).
+    func retryDeferredClear(launch: Bool = false) async {
+        guard PendingTraceClears.load().contains(profile.id), !isUnlocked else { return }
+        if !leavesNoTraces {
+            PendingTraceClears.remove(profile.id)
+            return
+        }
+        await clearTracesIfSafe(launch: launch)
     }
 
     /// Shared cancel path for Lock and the Backup UI button. Keychain untouched.
