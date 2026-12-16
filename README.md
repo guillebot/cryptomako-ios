@@ -17,13 +17,15 @@ It's the iOS sibling of **[guillebot/cryptomako](https://github.com/guillebot/cr
 - Marketing version **1.0.0**, current build **112**. Requires iOS / iPadOS 17 or later.
 - Distributed to testers through **TestFlight**. **Version 1.0 is not released on the App Store** (its App Store Connect state is "Prepare for Submission").
 - TestFlight as of 2026-12-16: builds 102, 103 and 105 are in external beta testing. Build 107 is waiting for Apple's beta review. Builds 106 and 108–112 are uploaded and added to the external testers group, but haven't been submitted for beta review yet.
+- Version 1.0 is being prepared for App Store submission. Nothing has been submitted to App Review yet.
+- Source release: [CryptoMako iOS 1.0 (build 112)](https://github.com/guillebot/cryptomako-ios/releases/tag/v1.0-build112). It's source only, because the app is installed through TestFlight or the App Store.
 - See [CHANGELOG.md](CHANGELOG.md) for what each build changed, and [docs/asc-checklist.md](docs/asc-checklist.md) for the App Store Connect history.
 
 ## Features
 
 ### Vaults
 
-- **Multiple vaults.** The vault list shows every vault; each one is unlocked, locked and configured separately. **Add Vault** opens an existing vault or creates a new format-8 vault (**Open Existing Vault** / **Create New Vault**). **Lock All** locks every unlocked vault.
+- **Multiple vaults.** The vault list shows every vault; each one is unlocked, locked and configured separately. **Add Vault** opens an existing vault or creates a new format-8 vault (**Open Existing Vault** / **Create New Vault**), or fills in the form from a shared vault with **Scan Vault QR** or **Paste** (see [Share Vault and Scan Vault QR](#share-vault-and-scan-vault-qr)). **Lock All** locks every unlocked vault.
 - **S3 over HTTPS only.** The endpoint must be `https://` (App Transport Security; no cleartext HTTP). A **local folder** storage mode exists for testing in the Simulator.
 - **Back Up Vault Key…** copies the vault's two key files (`masterkey.cryptomator` and `vault.cryptomator`) without decrypting them, and works while the vault is locked.
 - Per-vault options: **Unlock when the app opens**, **Keep in Files after CryptoMako closes** (on by default), **Leave no traces when locked**, **Name in Files…**, **Rename…**, **Remove Vault from This Device…** (never deletes anything in the bucket).
@@ -37,6 +39,7 @@ Browse folders, preview files, create folders, upload files (**Upload Files…**
 - Each unlocked vault appears as its own location in the Files app, named **"CryptoMako - &lt;vault name&gt;"** (for example "CryptoMako - Photos"). The vault carried over from an older single-vault install is named "CryptoMako - Vault". **Name in Files…** sets a custom name per vault; existing locations are renamed in place.
 - In Files you can open, download, edit, upload, create folders, rename, move and delete. Writes are fail-closed: Files only reports success after the change is saved to the bucket.
 - Edits are conditional on the version you opened. If another device changed the file first, your version is kept next to it as `name (Conflict from <device> YYYY-MM-DD HHmm).ext`, so nothing is lost.
+- **Spotlight.** CryptoMako doesn't send anything to Spotlight itself, but iOS indexes the names of vault files that show up in the Files app (and sometimes thumbnails). iOS gives apps no per-vault or per-file switch to stop this, so there is no "Hide from Spotlight" setting on iOS. The only controls are **Leave no traces when locked**, which removes the vault from Files when it locks (this should also clear its search entries, but that hasn't been checked on a device yet), and the device-wide switch **Settings > Siri & Search > Files > Show Content in Search**, which hides everything in the Files app from search, not just vaults.
 - Locking a vault removes its Files location, and iOS deletes the downloaded copies. With **Keep in Files after CryptoMako closes** off, Files can open the vault only after you unlock it in CryptoMako since the device last restarted.
 
 ### Vault Trash
@@ -67,8 +70,15 @@ A per-vault setting, **off by default**, that can be turned on or off for an exi
 ### Share Vault and Scan Vault QR
 
 - **Share Vault…** (the **…** menu of an unlocked vault) asks for Face ID, Touch ID or the device passcode, then shows every connection detail as text with a copy button (vault name, endpoint, region, bucket, prefix, path-style setting, access key ID, secret access key, vault password), the vault code, and a QR code holding all of it. The secret key and password are hidden until revealed; the QR code always holds everything. A warning says that anyone who sees it gets full access to the vault and its bucket. The sheet is covered while the app is in the background and closes when the vault locks. Copies stay on this device (no Universal Clipboard) and are cleared from the clipboard after 60 seconds.
-- **Add Vault → Scan Vault QR** reads that QR code with the camera (VisionKit, or AVFoundation on devices without it), from a photo, or from a pasted vault code, and fills in the form. Nothing is saved until you tap **Add**, and the vault unlocks with the shared password. An import always adds a new vault entry; if the name is taken it becomes "Name 2". iOS can't add the same vault twice on one device (the Files app location is tied to the vault).
-- The code is the shared cross-platform format `cryptomako-vault:1:<base64url JSON>`, the same as CryptoMako for Mac 1.2.11 Export vault / Import vault. Spec: [docs/vault-share-format.md](https://github.com/guillebot/cryptomako/blob/main/docs/vault-share-format.md) in the main repo.
+- **Add Vault** has a **Shared Vault** section with **Scan Vault QR** and **Paste**. **Scan Vault QR** reads the QR code with the camera (VisionKit, or AVFoundation on devices without it) or from a photo, and **Paste** takes the vault code from the clipboard. Either one fills in the form. Nothing is saved until you tap **Add**, and the vault unlocks with the shared password. An import always adds a new vault entry; if the name is taken it becomes "Name 2".
+- The code is the shared cross-platform share string `cryptomako-vault:1:<base64url JSON>`, the same string CryptoMako for Mac 1.2.11 shows in Share vault and accepts in Import vault. Spec: [docs/vault-share-format.md](https://github.com/guillebot/cryptomako/blob/main/docs/vault-share-format.md) in the main repo. The share string is not encrypted: anyone who sees it or scans the QR code gets the vault password and the S3 secret key.
+
+Limits on iOS:
+
+- **HTTPS endpoints only.** A shared vault whose endpoint isn't `https://` fills in the form with a note, but iOS won't connect to it.
+- **Always path-style requests.** iOS always uses path-style S3 requests. If the shared vault says `pathStyle: false` (virtual-hosted addressing), iOS shows a note; most S3 services accept both.
+- **The same vault can't be added twice on one device.** The Files app location is tied to the vault, so adding a vault that's already on the device fails with "This vault is already added as …".
+- **No encrypted export file.** The encrypted `.cryptomako-vault` file that Export Vault… / Import Vault… use on the Mac isn't supported on iOS. iOS only shares and imports the share string (QR code or pasted text).
 
 ### Share sheet
 

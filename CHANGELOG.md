@@ -1,8 +1,11 @@
 # Changelog
 
+Source release: [CryptoMako iOS 1.0 (build 112)](https://github.com/guillebot/cryptomako-ios/releases/tag/v1.0-build112).
+
 ## Build 112
 - **Share Vault…** in an unlocked vault's **…** menu: after Face ID, Touch ID or the device passcode, shows every connection detail with copy buttons, the vault code and a QR code (error correction M). Secret key and password are hidden until revealed; a warning says the code gives full access to the vault and its bucket. Covered while the app is in the background, closed when the vault locks. Copies are device-only and expire from the clipboard after 60 s.
 - **Scan Vault QR** in Add Vault: camera (VisionKit DataScanner, AVFoundation fallback; works on iPad), a photo of the code (Vision), or a pasted vault code fills in the form; you still tap Add. Imports always add a new vault entry; a taken name becomes "Name 2". Virtual-hosted (pathStyle false) and non-HTTPS endpoints get a note.
+- Import limits on iOS: HTTPS endpoints only, always path-style requests (a virtual-hosted vault gets a note), and the same vault can't be added twice on one device. The encrypted `.cryptomako-vault` Export/Import file from the Mac isn't supported on iOS; iOS only uses the share string.
 - Format: `cryptomako-vault:1:<base64url, no padding, of UTF-8 JSON>` with keys v, name, endpoint, region, bucket, prefix, pathStyle, accessKeyId, secretAccessKey, vaultPassword; name, endpoint and bucket required; missing v means 1 and any other v is rejected; missing prefix/region/pathStyle default to "" / us-east-1 / true and missing keys/password to ""; unknown keys ignored. Tested against the shared vectors (fixtures/vault-share/v1.json, copied from the main repo). Same as CryptoMako for Mac 1.2.11. Spec: [docs/vault-share-format.md](https://github.com/guillebot/cryptomako/blob/main/docs/vault-share-format.md).
 - Adds camera and Face ID usage descriptions.
 
