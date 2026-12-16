@@ -49,12 +49,14 @@ final class VaultEnumerator: NSObject, NSFileProviderEnumerator {
         task = Task {
             do {
                 // Refresh listing from S3, but keep DirectoryIndex parent map via children().
+                let tracking = try await index.tracking(fresh: false)
                 await index.invalidateListing()
-                let nodes = try await index.children(of: dirId)
+                let nodes = try await index.changes.enumerateItems(
+                    dirId: dirId, identity: tracking.identity, epoch: tracking.epoch,
+                    lister: { [index] in try await index.children(of: $0) }
+                )
                 log.info("enumerate dirId=\(self.dirId, privacy: .public) count=\(nodes.count)")
-                let items = VaultListingItems.items(nodes: nodes, dirId: dirId, containerIdentifier: containerIdentifier)
-                await index.recordSnapshot(dirId: dirId, identifiers: Set(items.map(\.itemIdentifier.rawValue)))
-                observer.didEnumerate(items)
+                observer.didEnumerate(VaultListingItems.items(nodes: nodes, dirId: dirId, containerIdentifier: containerIdentifier))
                 observer.finishEnumerating(upTo: nil)
             } catch {
                 log.error("enumerate failed dirId=\(self.dirId, privacy: .public): \(logErrorCode(error), privacy: .public) \(error.localizedDescription, privacy: .private)")
@@ -63,21 +65,33 @@ final class VaultEnumerator: NSObject, NSFileProviderEnumerator {
         }
     }
 
+    /// S3 has no change feed: re-list and diff against the persisted snapshot of what
+    /// the system was last told. When that's impossible (old/foreign anchor, vault
+    /// replaced, new unlock, no snapshot) the anchor expires and the system re-enumerates,
+    /// never "no changes" from a stale anchor.
     func enumerateChanges(for observer: NSFileProviderChangeObserver, from anchor: NSFileProviderSyncAnchor) {
-        // Full refresh of children plus deletions (removed, renamed, moved away).
         task = Task {
             do {
+                let tracking = try await index.tracking(fresh: true)
                 await index.invalidateListing()
-                let nodes = try await index.children(of: dirId)
-                let updated = VaultListingItems.items(nodes: nodes, dirId: dirId, containerIdentifier: containerIdentifier)
-                let deleted = await index.takeDeletions(dirId: dirId, current: Set(updated.map(\.itemIdentifier.rawValue)))
-                if !deleted.isEmpty {
-                    observer.didDeleteItems(withIdentifiers: deleted.map { NSFileProviderItemIdentifier(rawValue: $0) })
+                let result = try await index.changes.enumerateChanges(
+                    dirId: dirId, from: anchor.rawValue, identity: tracking.identity, epoch: tracking.epoch,
+                    lister: { [index] in try await index.children(of: $0) }
+                )
+                switch result {
+                case .expired(let reason):
+                    log.info("enumerateChanges dirId=\(self.dirId, privacy: .public): anchor expired (\(reason, privacy: .public))")
+                    observer.finishEnumeratingWithError(NSFileProviderError(.syncAnchorExpired))
+                case .changes(let nodes, let deletedIds, let next):
+                    let updated = VaultListingItems.items(nodes: nodes, dirId: dirId, containerIdentifier: containerIdentifier)
+                    var deleted = Set(deletedIds).union(await index.takeRetired())
+                    deleted.subtract(updated.map(\.itemIdentifier.rawValue))
+                    if !deleted.isEmpty {
+                        observer.didDeleteItems(withIdentifiers: deleted.sorted().map { NSFileProviderItemIdentifier(rawValue: $0) })
+                    }
+                    if !updated.isEmpty { observer.didUpdate(updated) }
+                    observer.finishEnumeratingChanges(upTo: NSFileProviderSyncAnchor(next.data), moreComing: false)
                 }
-                if !updated.isEmpty {
-                    observer.didUpdate(updated)
-                }
-                observer.finishEnumeratingChanges(upTo: VaultSyncAnchor.make(), moreComing: false)
             } catch {
                 log.error(
                     "enumerateChanges failed dirId=\(self.dirId, privacy: .public): \(logErrorCode(error), privacy: .public) \(error.localizedDescription, privacy: .private)"
@@ -87,19 +101,18 @@ final class VaultEnumerator: NSObject, NSFileProviderEnumerator {
         }
     }
 
+    /// nil (no anchor yet) until this process has seen the vault; never a timestamp
+    /// that would make any old anchor look current.
     func currentSyncAnchor(completionHandler: @escaping (NSFileProviderSyncAnchor?) -> Void) {
-        completionHandler(VaultSyncAnchor.make())
+        Task {
+            completionHandler(await index.cachedAnchor().map { NSFileProviderSyncAnchor($0.data) })
+        }
     }
 }
 
-enum VaultSyncAnchor {
-    static func make() -> NSFileProviderSyncAnchor {
-        NSFileProviderSyncAnchor(Data(String(Date().timeIntervalSince1970).utf8))
-    }
-}
-
-/// Working set: re-checks the folders the system has open in this process, so renames,
-/// conflict copies and changes made by the app show up after signalEnumerator(.workingSet).
+/// Working set: every folder the system has listed (persisted across extension
+/// relaunches) plus the root, diffed against the stored snapshots, so files another
+/// device added, deleted or renamed show up after signalEnumerator(.workingSet).
 final class WorkingSetEnumerator: NSObject, NSFileProviderEnumerator {
     private let index: VaultIndex
     private var task: Task<Void, Never>?
@@ -112,37 +125,74 @@ final class WorkingSetEnumerator: NSObject, NSFileProviderEnumerator {
     }
 
     func enumerateItems(for observer: NSFileProviderEnumerationObserver, startingAt page: NSFileProviderPage) {
-        observer.finishEnumerating(upTo: nil)
+        task = Task {
+            do {
+                let tracking = try await index.tracking(fresh: true)
+                await index.invalidateListing()
+                let nodes = try await index.changes.enumerateWorkingSetItems(
+                    identity: tracking.identity, epoch: tracking.epoch,
+                    lister: { [index] in try await index.children(of: $0) }
+                )
+                observer.didEnumerate(await items(for: nodes))
+                observer.finishEnumerating(upTo: nil)
+            } catch {
+                log.error("working set enumerate failed: \(logErrorCode(error), privacy: .public)")
+                observer.finishEnumeratingWithError(error)
+            }
+        }
     }
 
     func enumerateChanges(for observer: NSFileProviderChangeObserver, from anchor: NSFileProviderSyncAnchor) {
         task = Task {
-            var deleted: [NSFileProviderItemIdentifier] = []
-            var updated: [NSFileProviderItem] = []
-            await index.invalidateListing()
-            for dirId in await index.trackedDirectories() {
-                guard let nodes = try? await index.children(of: dirId) else { continue }
-                let container: NSFileProviderItemIdentifier
-                if dirId.isEmpty {
-                    container = .rootContainer
-                } else if let info = try? await index.directoryInfo(dirId: dirId, hintParent: nil) {
-                    container = ItemID.directory(dirId: dirId, parentDirId: info.parentDirId)
-                } else {
-                    continue
+            do {
+                let tracking = try await index.tracking(fresh: true)
+                await index.invalidateListing()
+                let result = try await index.changes.enumerateWorkingSet(
+                    from: anchor.rawValue, identity: tracking.identity, epoch: tracking.epoch,
+                    lister: { [index] in try await index.children(of: $0) }
+                )
+                switch result {
+                case .expired(let reason):
+                    log.info("working set: anchor expired (\(reason, privacy: .public))")
+                    observer.finishEnumeratingWithError(NSFileProviderError(.syncAnchorExpired))
+                case .changes(let nodes, let deletedIds, let next):
+                    let updated = await items(for: nodes)
+                    var deleted = Set(deletedIds).union(await index.takeRetired())
+                    deleted.subtract(updated.map(\.itemIdentifier.rawValue))
+                    if !deleted.isEmpty {
+                        observer.didDeleteItems(withIdentifiers: deleted.sorted().map { NSFileProviderItemIdentifier(rawValue: $0) })
+                    }
+                    if !updated.isEmpty { observer.didUpdate(updated) }
+                    observer.finishEnumeratingChanges(upTo: NSFileProviderSyncAnchor(next.data), moreComing: false)
                 }
-                let items = VaultListingItems.items(nodes: nodes, dirId: dirId, containerIdentifier: container)
-                updated += items
-                deleted += await index.takeDeletions(dirId: dirId, current: Set(items.map(\.itemIdentifier.rawValue)))
-                    .map { NSFileProviderItemIdentifier(rawValue: $0) }
+            } catch {
+                log.error("working set changes failed: \(logErrorCode(error), privacy: .public)")
+                observer.finishEnumeratingWithError(error)
             }
-            if !deleted.isEmpty { observer.didDeleteItems(withIdentifiers: deleted) }
-            if !updated.isEmpty { observer.didUpdate(updated) }
-            observer.finishEnumeratingChanges(upTo: VaultSyncAnchor.make(), moreComing: false)
         }
     }
 
     func currentSyncAnchor(completionHandler: @escaping (NSFileProviderSyncAnchor?) -> Void) {
-        completionHandler(VaultSyncAnchor.make())
+        Task {
+            completionHandler(await index.cachedAnchor().map { NSFileProviderSyncAnchor($0.data) })
+        }
+    }
+
+    /// Items need their exact parent identifier; resolve each parent folder once.
+    private func items(for nodes: [VaultNode]) async -> [NSFileProviderItem] {
+        var result: [NSFileProviderItem] = []
+        for (parent, children) in Dictionary(grouping: nodes, by: \.parentDirId) {
+            let container: NSFileProviderItemIdentifier
+            if parent.isEmpty {
+                container = .rootContainer
+            } else if let info = try? await index.directoryInfo(dirId: parent, hintParent: nil) {
+                container = ItemID.directory(dirId: parent, parentDirId: info.parentDirId)
+            } else {
+                continue
+            }
+            result += VaultListingItems.items(nodes: children, dirId: parent, containerIdentifier: container)
+        }
+        return result
     }
 }
 

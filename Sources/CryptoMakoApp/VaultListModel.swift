@@ -246,6 +246,34 @@ final class VaultListModel: ObservableObject {
         reloadBackupSources()
     }
 
+    // MARK: Remote change pickup
+
+    private var pollTask: Task<Void, Never>?
+    static let remotePollInterval: Duration = .seconds(30)
+
+    /// Foreground: signal Files for every unlocked vault, then poll every 30 s while
+    /// the app stays active. Nothing runs in the background.
+    func sceneBecameActive() {
+        for vault in vaults where vault.isUnlocked {
+            Task { await vault.refreshFilesFromRemote() }
+        }
+        pollTask?.cancel()
+        pollTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: Self.remotePollInterval)
+                guard !Task.isCancelled, let self else { return }
+                for vault in self.vaults where vault.isUnlocked {
+                    await vault.pollRemoteChanges()
+                }
+            }
+        }
+    }
+
+    func sceneLeftForeground() {
+        pollTask?.cancel()
+        pollTask = nil
+    }
+
     /// Lock every vault (each removes only its own Files location).
     func lockAll() async {
         for vault in vaults {

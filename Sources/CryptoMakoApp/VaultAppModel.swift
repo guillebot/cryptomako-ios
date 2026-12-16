@@ -57,6 +57,8 @@ final class VaultAppModel: ObservableObject, Identifiable {
     nonisolated var id: String { profileID }
     private let profileID: String
     private var backupTask: Task<Void, Never>?
+    private let remoteProbe = RemoteChangeProbe()
+    private var probing = false
 
     var currentDirId: String {
         pathStack.last?.dirId ?? ""
@@ -181,6 +183,7 @@ final class VaultAppModel: ObservableObject, Identifiable {
         pathStack = []
         phase = .browsing
         AppUnlockMarker.markUnlocked(vaultID: profile.id)
+        remoteProbe.reset()
         do {
             try await reloadListing()
             statusMessage = "Unlocked."
@@ -189,6 +192,7 @@ final class VaultAppModel: ObservableObject, Identifiable {
             lastError = statusMessage
         }
         await registerFileProviderDomainIfNeeded()
+        await signalFileProviderRefresh()
     }
 
     /// Update the profile copy after the list changed it (e.g. domain adoption).
@@ -228,8 +232,10 @@ final class VaultAppModel: ObservableObject, Identifiable {
             phase = .browsing
             statusMessage = "Unlocked."
             AppUnlockMarker.markUnlocked(vaultID: profile.id)
+            remoteProbe.reset()
             list?.noteActive(profile.id)
             await registerFileProviderDomainIfNeeded()
+            await signalFileProviderRefresh()
             _ = ShareInbox.purgeStale()
             await importShareInbox(includeUnassigned: true)
         } catch {
@@ -261,6 +267,7 @@ final class VaultAppModel: ObservableObject, Identifiable {
         phase = .locked
         statusMessage = "Locking…"
         AppUnlockMarker.clear(vaultID: profile.id)
+        remoteProbe.reset()
         // 3) Scrub open/preview temps (secrets stay in Keychain).
         Self.scrubOpenTemps()
         // 4) Unregister Files domain and await so Lock is durable before return.
@@ -930,6 +937,33 @@ final class VaultAppModel: ObservableObject, Identifiable {
             try? await NSFileProviderManager.remove(d)
         }
         registeredDomainID = nil
+    }
+
+    // MARK: - Remote change pickup (another device wrote to the bucket)
+
+    /// App came to the foreground: ask Files to re-check what it has (working set +
+    /// root). The extension diffs against its stored snapshots, so this is cheap
+    /// when nothing changed.
+    func refreshFilesFromRemote() async {
+        guard isUnlocked else { return }
+        await signalFileProviderRefresh()
+    }
+
+    /// Foreground poll (every 30 s while active): one LIST per open folder and per
+    /// folder Files has listed, plus the vault identity. Signals Files and refreshes
+    /// the in-app listing only when something actually differs.
+    func pollRemoteChanges() async {
+        guard isUnlocked, !probing, !settings.isLocal, let session else { return }
+        probing = true
+        defer { probing = false }
+        var folders = [currentDirId]
+        if let domainID = registeredDomainID ?? profile.domainIdentifier {
+            let tracked = ChangeTrackingStore(directory: AppIdentifiers.fileProviderChangesDirectory, domain: domainID).load().recent
+            folders += tracked.prefix(32)
+        }
+        guard (try? await remoteProbe.check(session: session, folders: folders)) == true else { return }
+        await signalFileProviderRefresh()
+        if !isBusy { try? await reloadListing() }
     }
 
     private func signalFileProviderRefresh() async {
