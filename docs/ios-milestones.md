@@ -1,5 +1,7 @@
 # CryptoMako iOS — milestones M0–M4
 
+> Historical record of the first milestones. For the current feature list see the [README](../README.md), and for changes per build see the [changelog](../CHANGELOG.md). Later builds added multiple vaults, rename/move and conflict copies in the Files app, padded long names, encrypted `dirid.c9r`, automatic pickup of changes from other devices, "Leave no traces when locked" and the vault Trash.
+
 Sibling roadmap for [guillebot/cryptomako](https://github.com/guillebot/cryptomako) on iOS / iPadOS.
 
 ## M0 — Shared cores
@@ -17,7 +19,7 @@ Sibling roadmap for [guillebot/cryptomako](https://github.com/guillebot/cryptoma
 
 ## M2 — Light writes ✅
 
-- Create folder, upload files (`fileImporter`), delete with confirm.
+- Create folder, upload files (`fileImporter`), delete with confirm. Since build 111, Delete moves the item to `CryptoMako Trash`; only deleting inside the trash is permanent.
 - Success only after remote `putObject` / `deleteObject` (or DirectoryObjectStore commit in local mode).
 - Listing refresh after each write.
 
@@ -30,7 +32,7 @@ Sibling roadmap for [guillebot/cryptomako](https://github.com/guillebot/cryptoma
 ## M4 — On-device backup ✅
 
 - Folder picker → walk → encrypt+put under `Backups/<name>/` with progress UI.
-- Reuses `BackupSyncExcludes` (`.DS_Store`, `node_modules`, …). Not full macOS Backup Sync parity.
+- Reuses `BackupSyncExcludes` (`.DS_Store`, `node_modules`, …). Later builds added Sync mode, several backup folders and skipping unchanged files.
 
 ## Polish ✅
 
@@ -45,6 +47,6 @@ Sibling roadmap for [guillebot/cryptomako](https://github.com/guillebot/cryptoma
 - Treating local CloudStorage / Files materialization as durable backup.
 - Inventing new `VaultSettings` JSON keys without Platforms review.
 
-## App Store Connect (later run)
+## App Store Connect
 
-- Screenshots, ASC app record, distribution cert / profiles, privacy nutrition labels, export compliance.
+- Done since: ASC app record, uploads to TestFlight, screenshots. See [asc-checklist.md](asc-checklist.md). Version 1.0 is not released on the App Store.
