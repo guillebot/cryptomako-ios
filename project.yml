@@ -14,7 +14,7 @@ packages:
 settings:
   base:
     MARKETING_VERSION: "1.0.0"
-    CURRENT_PROJECT_VERSION: "111"
+    CURRENT_PROJECT_VERSION: "112"
     SWIFT_VERSION: "5.10"
     CODE_SIGN_STYLE: Automatic
     DEVELOPMENT_TEAM: "H4K6YW7MQM"
@@ -77,6 +77,8 @@ targets:
           - UIInterfaceOrientationLandscapeRight
         NSHumanReadableCopyright: "© 2026 Guillermo Schimmel. AGPLv3."
         NSPhotoLibraryUsageDescription: "CryptoMako can upload photos you choose into your encrypted vault."
+        NSCameraUsageDescription: "CryptoMako uses the camera to scan a vault QR code from Share Vault on another device."
+        NSFaceIDUsageDescription: "CryptoMako asks for Face ID before showing a vault's secret key and password in Share Vault."
         # ATS on (default): cleartext HTTP to S3 is blocked. Local fixtures use DirectoryObjectStore.
 
   CryptoMakoFileProvider:

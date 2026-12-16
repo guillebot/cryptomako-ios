@@ -22,6 +22,10 @@
 	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
+	<key>NSCameraUsageDescription</key>
+	<string>CryptoMako uses the camera to scan a vault QR code from Share Vault on another device.</string>
+	<key>NSFaceIDUsageDescription</key>
+	<string>CryptoMako asks for Face ID before showing a vault's secret key and password in Share Vault.</string>
 	<key>NSHumanReadableCopyright</key>
 	<string>© 2026 Guillermo Schimmel. AGPLv3.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
