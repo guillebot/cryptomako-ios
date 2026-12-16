@@ -14,9 +14,9 @@ It's the iOS sibling of **[guillebot/cryptomako](https://github.com/guillebot/cr
 
 ## Status
 
-- Marketing version **1.0.0**, current build **111**. Requires iOS / iPadOS 17 or later.
+- Marketing version **1.0.0**, current build **112**. Requires iOS / iPadOS 17 or later.
 - Distributed to testers through **TestFlight**. **Version 1.0 is not released on the App Store** (its App Store Connect state is "Prepare for Submission").
-- TestFlight as of 2026-12-16: builds 102, 103 and 105 are in external beta testing. Build 107 is waiting for Apple's beta review. Builds 106 and 108–111 are uploaded and added to the external testers group, but haven't been submitted for beta review yet.
+- TestFlight as of 2026-12-16: builds 102, 103 and 105 are in external beta testing. Build 107 is waiting for Apple's beta review. Builds 106 and 108–112 are uploaded and added to the external testers group, but haven't been submitted for beta review yet.
 - See [CHANGELOG.md](CHANGELOG.md) for what each build changed, and [docs/asc-checklist.md](docs/asc-checklist.md) for the App Store Connect history.
 
 ## Features
@@ -63,6 +63,12 @@ A per-vault setting, **off by default**, that can be turned on or off for an exi
 - While the setting is on, **Keep in Files after CryptoMako closes** stays off.
 - Nothing is deleted from the bucket. The vault's connection settings and its saved secret key and password stay on the device.
 - Limits: copies already opened, shared or exported to other apps can't be reached, nor can device or iCloud backups made while files were downloaded, or swap. Files are deleted, not overwritten; iOS already encrypts the device's storage.
+
+### Share Vault and Scan Vault QR
+
+- **Share Vault…** (the **…** menu of an unlocked vault) asks for Face ID, Touch ID or the device passcode, then shows every connection detail as text with a copy button (vault name, endpoint, region, bucket, prefix, path-style setting, access key ID, secret access key, vault password), the vault code, and a QR code holding all of it. The secret key and password are hidden until revealed; the QR code always holds everything. A warning says that anyone who sees it gets full access to the vault and its bucket. The sheet is covered while the app is in the background and closes when the vault locks. Copies stay on this device (no Universal Clipboard) and are cleared from the clipboard after 60 seconds.
+- **Add Vault → Scan Vault QR** reads that QR code with the camera (VisionKit, or AVFoundation on devices without it), from a photo, or from a pasted vault code, and fills in the form. Nothing is saved until you tap **Add**, and the vault unlocks with the shared password. An import always adds a new vault entry; if the name is taken it becomes "Name 2". iOS can't add the same vault twice on one device (the Files app location is tied to the vault).
+- The code is the shared cross-platform format `cryptomako-vault:1:<base64url JSON>`, the same as CryptoMako for Mac 1.2.11 Export vault / Import vault. Spec: [docs/vault-share-format.md](https://github.com/guillebot/cryptomako/blob/main/docs/vault-share-format.md) in the main repo.
 
 ### Share sheet
 

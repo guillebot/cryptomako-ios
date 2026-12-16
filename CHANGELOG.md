@@ -1,5 +1,11 @@
 # Changelog
 
+## Build 112
+- **Share Vault…** in an unlocked vault's **…** menu: after Face ID, Touch ID or the device passcode, shows every connection detail with copy buttons, the vault code and a QR code (error correction M). Secret key and password are hidden until revealed; a warning says the code gives full access to the vault and its bucket. Covered while the app is in the background, closed when the vault locks. Copies are device-only and expire from the clipboard after 60 s.
+- **Scan Vault QR** in Add Vault: camera (VisionKit DataScanner, AVFoundation fallback; works on iPad), a photo of the code (Vision), or a pasted vault code fills in the form; you still tap Add. Imports always add a new vault entry; a taken name becomes "Name 2". Virtual-hosted (pathStyle false) and non-HTTPS endpoints get a note.
+- Format: `cryptomako-vault:1:<base64url, no padding, of UTF-8 JSON>` with keys v, name, endpoint, region, bucket, prefix, pathStyle, accessKeyId, secretAccessKey, vaultPassword; unknown keys ignored; missing prefix/region/pathStyle default to "" / us-east-1 / true; v above 1 rejected. Same as CryptoMako for Mac 1.2.11. Spec: [docs/vault-share-format.md](https://github.com/guillebot/cryptomako/blob/main/docs/vault-share-format.md).
+- Adds camera and Face ID usage descriptions.
+
 ## Build 111
 - Vault Trash, the same as CryptoMako for Mac: Delete in the app and in the Files app moves the item into the encrypted folder `CryptoMako Trash` at the top of the vault instead of deleting it from the bucket. Name clashes there become `name 2.ext`, `name 3.ext`, … Deleting something already inside the trash, or the trash folder itself, is permanent; the app asks "Delete permanently?" first. New "Empty Trash" action with a confirmation. The trash is never emptied automatically.
 

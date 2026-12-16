@@ -1,4 +1,5 @@
 import SwiftUI
+import LocalAuthentication
 import UIKit
 import UniformTypeIdentifiers
 import CryptoMakoShared
@@ -217,6 +218,7 @@ struct VaultDetailView: View {
     @State private var confirmLockAndClear = false
     @State private var pendingCount: Int?
     @State private var waitingForUploads = false
+    @State private var sharedVault: SharedVault?
 
     /// Manual Lock with "Leave no traces when locked": confirm (lists what is erased),
     /// then wait up to 45 s for uploads. If changes are still pending, ask: Keep Waiting,
@@ -243,6 +245,29 @@ struct VaultDetailView: View {
         }
         waitingForUploads = false
         await model.lock()
+    }
+
+    /// Share Vault: Face ID / Touch ID / passcode first; the vault must be unlocked.
+    private func openShareVault() async {
+        guard model.isUnlocked else { return }
+        let result = await DeviceOwnerCheck.authenticate(reason: "Show the secret key and password for \"\(model.profile.name)\"")
+        switch result {
+        case .success:
+            guard model.isUnlocked else { return }
+            guard !model.secretKey.isEmpty, !model.password.isEmpty else {
+                model.statusMessage = "Share Vault needs the secret access key and vault password saved in this vault's connection."
+                return
+            }
+            sharedVault = SharedVault(payload: VaultSharePayload(
+                name: model.profile.name,
+                settings: model.profile.settings,
+                secretKey: model.secretKey,
+                password: model.password
+            ))
+        case .failure(let error):
+            if let la = error as? LAError, la.code == .userCancel || la.code == .appCancel || la.code == .systemCancel { return }
+            model.statusMessage = "Share Vault: \(error.localizedDescription)"
+        }
     }
 
     var body: some View {
@@ -284,6 +309,13 @@ struct VaultDetailView: View {
                         } label: {
                             Label("Back Up Vault Key…", systemImage: "key")
                         }
+                        if !model.profile.settings.isLocal {
+                            Button {
+                                Task { await openShareVault() }
+                            } label: {
+                                Label("Share Vault…", systemImage: "qrcode")
+                            }
+                        }
                     } label: {
                         Image(systemName: "ellipsis.circle")
                     }
@@ -299,6 +331,13 @@ struct VaultDetailView: View {
                     }
                 }
             }
+        }
+        .sheet(item: $sharedVault) { shared in
+            ShareVaultView(payload: shared.payload)
+        }
+        .onChange(of: model.isUnlocked) { _, unlocked in
+            // Share Vault closes when the vault locks.
+            if !unlocked { sharedVault = nil }
         }
         .sheet(item: Binding(
             get: { model.previewText.map { PreviewPayload(title: model.previewTitle ?? "File", text: $0) } },
@@ -552,6 +591,8 @@ struct AddVaultView: View {
     @State private var confirm = ""
     @State private var working = false
     @State private var error: String?
+    @State private var showScanner = false
+    @State private var importNotice: [String]?
 
     private var suggestedName: String {
         VaultDisplayName.suggested(for: settings, others: list.names(except: nil))
@@ -577,6 +618,29 @@ struct AddVaultView: View {
     var body: some View {
         NavigationStack {
             Form {
+                Section {
+                    Button {
+                        showScanner = true
+                    } label: {
+                        Label("Scan Vault QR", systemImage: "qrcode.viewfinder")
+                    }
+                    .disabled(working)
+                    PasteButton(payloadType: String.self) { strings in
+                        Task { @MainActor in pasteVaultCode(strings.first ?? "") }
+                    }
+                    .labelStyle(.titleAndIcon)
+                    .disabled(working)
+                    if let importNotice {
+                        ForEach(importNotice, id: \.self) { line in
+                            Text(line).font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                } header: {
+                    Text("Shared Vault")
+                } footer: {
+                    Text("Scan the QR code from Share Vault on another device, or paste its vault code. The form is filled in; check it, then tap Add.")
+                }
+
                 Section {
                     Picker("Action", selection: $mode) {
                         Text("Open Existing Vault").tag(Mode.open)
@@ -654,6 +718,9 @@ struct AddVaultView: View {
             .navigationTitle("Add Vault")
             .navigationBarTitleDisplayMode(.inline)
             .interactiveDismissDisabled(working)
+            .sheet(isPresented: $showScanner) {
+                ScanVaultQRView { payload in apply(payload) }
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Cancel") { dismiss() }
@@ -668,6 +735,28 @@ struct AddVaultView: View {
                     }
                 }
             }
+        }
+    }
+
+    /// Pre-fills the form from a shared vault. Always a new vault entry; a taken name gets " 2".
+    private func apply(_ payload: VaultSharePayload) {
+        mode = .open
+        settings = payload.settings
+        secretKey = payload.secretAccessKey
+        password = payload.vaultPassword
+        confirm = ""
+        name = payload.importName(others: list.names(except: nil))
+        nameEdited = true
+        error = nil
+        importNotice = ["Filled in from a shared vault. Check the details, then tap Add."] + payload.importNotes
+    }
+
+    private func pasteVaultCode(_ text: String) {
+        do {
+            apply(try VaultSharePayload.decode(text))
+        } catch {
+            importNotice = nil
+            self.error = error.localizedDescription
         }
     }
 
