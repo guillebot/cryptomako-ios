@@ -248,26 +248,29 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
         log.info(
             "modifyItem name=\(item.filename, privacy: .private) fields=\(String(describing: changedFields), privacy: .public) parent=\(item.parentItemIdentifier.rawValue, privacy: .public)"
         )
-        // Defensive: even without .allowsTrashing, some paths still reparent to trash.
-        // Treat as permanent remote delete (product: fail-closed MinIO delete, no soft trash).
-        // Huge folders need runLongDelete heartbeat or Finder aborts with -36.
+        // Even without .allowsTrashing, some paths reparent to the system trash.
+        // Never delete from the bucket here: move the item into "CryptoMako Trash" in
+        // the vault (items already in the trash stay there).
         if changedFields.contains(.parentItemIdentifier), Self.isTrashIdentifier(item.parentItemIdentifier) {
             log.info("trash via modifyItem name=\(item.filename, privacy: .private) id=\(item.itemIdentifier.rawValue, privacy: .public)")
-            return runLongDelete(label: "Deleting \(item.filename) from CryptoMako vault") { [index] progress in
+            return runLongDelete(label: "Moving \(item.filename) to CryptoMako Trash") { [index, domain] progress in
                 let session = try await index.session()
                 guard let parsed = ItemID.parse(item.itemIdentifier) else {
                     throw NSFileProviderError(.noSuchItem)
                 }
-                try await Self.remoteDelete(
-                    parsed: parsed,
-                    session: session,
-                    index: index,
-                    onProgress: { progress.pulse() }
-                )
+                let node = try await Self.currentNode(parsed: parsed, session: session, index: index)
+                let moved = try await session.moveToVaultTrash(node)
+                progress.pulse()
                 await index.invalidateListing()
-                completionHandler(nil, [], false, nil)
+                await index.retire(item.itemIdentifier.rawValue)
+                await Self.signalChanges(domain: domain)
+                let parent = item.parentItemIdentifier
+                let result: VaultItem = moved.kind == .directory
+                    ? .directory(dirId: moved.dirId ?? "", parentDirId: moved.parentDirId, name: moved.cleartextName, parentItemIdentifier: parent)
+                    : .file(node: moved, parentItemIdentifier: parent)
+                completionHandler(result.withIdentifier(item.itemIdentifier), [], false, nil)
             } onError: { error in
-                log.error("trash delete failed: \(logErrorCode(error), privacy: .public) \(error.localizedDescription, privacy: .private)")
+                log.error("trash move failed: \(logErrorCode(error), privacy: .public) \(error.localizedDescription, privacy: .private)")
                 completionHandler(nil, [], false, error)
             }
         }
@@ -446,12 +449,10 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
                     throw NSFileProviderError(.deletionRejected)
                 }
             }
-            try await Self.remoteDelete(
-                parsed: parsed,
-                session: session,
-                index: index,
-                onProgress: { progress.pulse() }
-            )
+            // Delete = move into "CryptoMako Trash" in the vault. Only an item already in
+            // the trash, or the trash folder itself, is deleted from the bucket.
+            let node = try await Self.currentNode(parsed: parsed, session: session, index: index)
+            try await session.trashOrDelete(node, onProgress: { progress.pulse() })
             await index.invalidateListing()
             completionHandler(nil)
         } onError: { error in
@@ -462,6 +463,25 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
 
     // MARK: - Helpers
 
+
+    /// The vault node behind a parsed identifier (folders resolved with their real parent).
+    private static func currentNode(
+        parsed: ItemIdentifier,
+        session: VaultSession,
+        index: VaultIndex
+    ) async throws -> VaultNode {
+        switch parsed {
+        case .root:
+            throw NSFileProviderError(.noSuchItem)
+        case .directory(let dirId, let knownParent):
+            return try await resolveDirectory(dirId: dirId, knownParent: knownParent, session: session, index: index)
+        case .file(let parentDirId, let cipherName):
+            guard let node = try await index.file(parentDirId: parentDirId, cipherName: cipherName) else {
+                throw NSFileProviderError(.noSuchItem)
+            }
+            return node
+        }
+    }
 
     private static func isTrashIdentifier(_ id: NSFileProviderItemIdentifier) -> Bool {
         if id == .trashContainer { return true }

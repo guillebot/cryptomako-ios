@@ -569,19 +569,57 @@ final class VaultAppModel: ObservableObject, Identifiable {
         }
     }
 
+    /// True when deleting "node" would remove it from the bucket: it's inside
+    /// "CryptoMako Trash", or it's the trash folder itself.
+    func deleteIsPermanent(_ node: VaultNode) async -> Bool {
+        guard let session else { return false }
+        return (try? await session.isInVaultTrash(node)) ?? false
+    }
+
+    /// Delete: moves the item into "CryptoMako Trash" at the vault root, unless it's
+    /// already in the trash (or is the trash folder), in which case it's deleted for good.
     func deleteNode(_ node: VaultNode) async {
         guard writesEnabled, let session else { return }
         isBusy = true
         statusMessage = "Deleting \(node.cleartextName)…"
         defer { isBusy = false }
         do {
-            try await session.deleteNode(node)
+            let outcome = try await session.trashOrDelete(node)
             try await reloadListing()
             await signalFileProviderRefresh()
-            statusMessage = "Deleted \(node.cleartextName)."
+            switch outcome {
+            case .movedToTrash:
+                statusMessage = "Moved \(node.cleartextName) to \(VaultSession.trashFolderName)."
+            case .deletedPermanently:
+                statusMessage = "Deleted \(node.cleartextName) permanently."
+            }
             lastError = nil
         } catch {
             statusMessage = "Delete failed: \(error.localizedDescription)"
+            lastError = error.localizedDescription
+        }
+    }
+
+    /// "Empty Trash": permanently deletes everything inside "CryptoMako Trash".
+    func emptyTrash() async {
+        guard writesEnabled, let session else { return }
+        isBusy = true
+        statusMessage = "Emptying \(VaultSession.trashFolderName)…"
+        defer { isBusy = false }
+        do {
+            let count = try await session.emptyVaultTrash()
+            // If we were browsing inside the trash, go back to the root: its subfolders are gone.
+            if let trashId = try? await session.vaultTrashId(), pathStack.contains(where: { $0.dirId == trashId }) {
+                pathStack = []
+            }
+            try await reloadListing()
+            await signalFileProviderRefresh()
+            statusMessage = count == 0 ? "\(VaultSession.trashFolderName) is empty."
+                : count == 1 ? "Deleted 1 item from \(VaultSession.trashFolderName) permanently."
+                : "Deleted \(count) items from \(VaultSession.trashFolderName) permanently."
+            lastError = nil
+        } catch {
+            statusMessage = "Couldn't empty the trash: \(error.localizedDescription)"
             lastError = error.localizedDescription
         }
     }
