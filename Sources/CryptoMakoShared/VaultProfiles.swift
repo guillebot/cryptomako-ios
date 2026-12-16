@@ -319,6 +319,39 @@ public struct VaultProfilesStore: Codable, Equatable, Sendable {
         return true
     }
 
+    /// File Provider domain identifier for a vault with this jti (nil: local vaults and
+    /// vaults without a jti get no Files location).
+    public static func filesDomainIdentifier(jti: String?, isLocal: Bool) -> String? {
+        guard !isLocal, let jti, !jti.isEmpty else { return nil }
+        return AppIdentifiers.domainIdentifier(jti: jti)
+    }
+
+    /// Add / import guard: the vault already on this device that a newly opened vault
+    /// would duplicate, whether that vault is locked or unlocked right now. Same Files
+    /// domain (same jti), or, for an S3 vault whose domain isn't recorded yet, the same
+    /// endpoint, bucket and prefix. A match means nothing may be saved or registered.
+    public func existingVault(domainIdentifier: String?, settings: VaultSettings) -> VaultProfile? {
+        if let domainIdentifier, let same = profiles.first(where: { $0.domainIdentifier == domainIdentifier }) {
+            return same
+        }
+        guard !settings.isLocal else { return nil }
+        let key = Self.remoteLocationKey(settings)
+        return profiles.first {
+            $0.domainIdentifier == nil && !$0.settings.isLocal && Self.remoteLocationKey($0.settings) == key
+        }
+    }
+
+    static func remoteLocationKey(_ settings: VaultSettings) -> String {
+        let trimmed = settings.endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        var endpoint = trimmed.lowercased()
+        if let url = URL(string: trimmed), let host = url.host {
+            let scheme = (url.scheme ?? "https").lowercased()
+            let port = url.port ?? (scheme == "http" ? 80 : 443)
+            endpoint = scheme + "://" + host.lowercased() + ":" + String(port)
+        }
+        return endpoint + "|" + settings.bucket + "|" + settings.normalizedPrefix
+    }
+
     /// Which vault owns `domainID` other than `exceptVaultID` (duplicate-vault guard).
     public func owner(ofDomainIdentifier domainID: String, except exceptVaultID: String) -> VaultProfile? {
         profiles.first { $0.id != exceptVaultID && $0.domainIdentifier == domainID }

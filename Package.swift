@@ -27,6 +27,23 @@ let package = Package(
                 .product(name: "CryptomatorCryptoLib", package: "cryptolib-swift"),
             ]
         ),
+        // The File Provider extension's sources, built as a library so swift test can
+        // drive them on the Mac host. Not a product: the Xcode extension target still
+        // compiles these files itself (project.yml).
+        .target(
+            name: "CryptoMakoFileProviderKit",
+            dependencies: ["CryptoMakoVault", "CryptoMakoS3", "CryptoMakoShared"],
+            path: "Sources/CryptoMakoFileProvider"
+        ),
+        .testTarget(
+            name: "CryptoMakoFileProviderTests",
+            dependencies: [
+                "CryptoMakoFileProviderKit",
+                "CryptoMakoVault",
+                "CryptoMakoS3",
+                "CryptoMakoShared",
+            ]
+        ),
         .testTarget(
             name: "CryptoMakoIntegrationTests",
             dependencies: [

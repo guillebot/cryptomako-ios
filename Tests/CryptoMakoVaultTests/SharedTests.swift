@@ -101,10 +101,16 @@ final class ShareInboxAndExcludesTests: XCTestCase {
 
 final class ShareInboxSecurityTests: XCTestCase {
     func testPurgeStaleRemovesOldFiles() throws {
-        // App Group may be nil in unsigned swift test — skip gracefully.
-        guard let dir = try? ShareInbox.ensureDirectory() else {
-            throw XCTSkip("App Group container unavailable in this environment")
+        // Never the real App Group container: on macOS 15+ writing there from an
+        // unsigned test runner fails with EPERM (and it would touch real user data).
+        let scratch = FileManager.default.temporaryDirectory.appendingPathComponent("cm-inbox-\(UUID().uuidString)")
+        let previous = ShareInbox.rootOverride
+        ShareInbox.rootOverride = scratch
+        defer {
+            ShareInbox.rootOverride = previous
+            try? FileManager.default.removeItem(at: scratch)
         }
+        let dir = try ShareInbox.ensureDirectory()
         let stale = dir.appendingPathComponent("00000000-0000-0000-0000-000000000000-old.txt")
         try Data("stale".utf8).write(to: stale)
         var values = URLResourceValues()

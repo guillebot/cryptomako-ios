@@ -25,10 +25,33 @@ actor VaultIndex {
     private var cachedSession: VaultSession?
     private var index: DirectoryIndex?
 
+    /// Tests: replaces Keychain + S3 unlock with an injected session (and its vault id).
+    typealias Unlocker = @Sendable () async throws -> (session: VaultSession, vaultID: String)
+    private let unlocker: Unlocker?
+    private let profilesURL: URL?
+    /// App-group defaults for AppUnlockMarker (nil = the real App Group suite).
+    private let markerDefaults: UserDefaults?
+    private let now: @Sendable () -> Date
+
     init(domainIdentifier: String) {
+        self.init(domainIdentifier: domainIdentifier, changesDirectory: AppIdentifiers.fileProviderChangesDirectory)
+    }
+
+    init(
+        domainIdentifier: String,
+        changesDirectory: URL?,
+        profilesURL: URL? = VaultProfilesStore.defaultURL,
+        markerDefaults: UserDefaults? = nil,
+        now: @escaping @Sendable () -> Date = { Date() },
+        unlocker: Unlocker? = nil
+    ) {
         self.domainIdentifier = domainIdentifier
+        self.profilesURL = profilesURL
+        self.markerDefaults = markerDefaults
+        self.now = now
+        self.unlocker = unlocker
         changes = ChangeEngine(store: ChangeTrackingStore(
-            directory: AppIdentifiers.fileProviderChangesDirectory,
+            directory: changesDirectory,
             domain: domainIdentifier
         ))
     }
@@ -80,23 +103,23 @@ actor VaultIndex {
     /// A replaced vault drops the cached session (its masterkey is gone).
     func tracking(fresh: Bool) async throws -> (session: VaultSession, identity: String, epoch: Int) {
         var unlocked = try await session()
-        if fresh || identity == nil || Date().timeIntervalSince(identity!.at) > 15 {
+        if fresh || identity == nil || now().timeIntervalSince(identity!.at) > 15 {
             let current = try await unlocked.identityFingerprint()
             if let previous = identity?.value, previous != current {
                 log.info("vault at this location was replaced; dropping session")
                 invalidate()
                 unlocked = try await session()
             }
-            identity = (current, Date())
+            identity = (current, now())
         }
-        let epoch = vaultID.map { AppUnlockMarker.epoch(vaultID: $0) } ?? 0
+        let epoch = vaultID.map { AppUnlockMarker.epoch(vaultID: $0, store: markerDefaults) } ?? 0
         return (unlocked, identity!.value, epoch)
     }
 
     /// For currentSyncAnchor: no network, nil before the first enumeration.
     func cachedAnchor() -> SyncAnchorToken? {
         guard let identity else { return nil }
-        let epoch = vaultID.map { AppUnlockMarker.epoch(vaultID: $0) } ?? 0
+        let epoch = vaultID.map { AppUnlockMarker.epoch(vaultID: $0, store: markerDefaults) } ?? 0
         return changes.currentAnchor(identity: identity.value, epoch: epoch)
     }
 
@@ -126,11 +149,11 @@ actor VaultIndex {
     /// `vaults.json` exists but no vault claims the domain, so a stale domain can
     /// never open another vault with the wrong credentials.
     private func resolveVault() throws -> (id: String, settings: VaultSettings, passwordAccount: String, secretKeyAccount: String) {
-        switch VaultProfilesStore.resolve(domainIdentifier: domainIdentifier) {
+        switch VaultProfilesStore.resolve(domainIdentifier: domainIdentifier, storeURL: profilesURL) {
         case .profile(let profile):
             // "Keep in Files after CryptoMako closes" off: only while the app has this
             // vault unlocked (since the device last started).
-            if !profile.staysInFilesWhenAppCloses, !AppUnlockMarker.isUnlockedInApp(vaultID: profile.id) {
+            if !profile.staysInFilesWhenAppCloses, !AppUnlockMarker.isUnlockedInApp(vaultID: profile.id, store: markerDefaults) {
                 log.info("vault requires an unlock in the app first")
                 throw NSFileProviderError(.notAuthenticated)
             }
@@ -162,6 +185,11 @@ actor VaultIndex {
     }
 
     private func unlock() async throws -> VaultSession {
+        if let unlocker {
+            let injected = try await unlocker()
+            vaultID = injected.vaultID
+            return injected.session
+        }
         let vault = try resolveVault()
         vaultID = vault.id
         let settings = vault.settings

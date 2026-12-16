@@ -136,7 +136,8 @@ final class VaultItem: NSObject, NSFileProviderItem {
             // (stale NFS / parentItemNotYetPropagated) before modifyItem ran. Cmd-Delete
             // / Delete go through deleteItem → remote MinIO delete (fail-closed).
             capabilities: [.allowsReading, .allowsWriting, .allowsDeleting, .allowsRenaming, .allowsReparenting],
-            documentSize: node.size.map { NSNumber(value: $0) },
+            // node.size is the ciphertext object size; Files shows and checks cleartext.
+            documentSize: node.size.map { NSNumber(value: VaultContentSize.cleartext(fromCiphertext: $0)) },
             itemVersion: NSFileProviderItemVersion(
                 contentVersion: content,
                 metadataVersion: content

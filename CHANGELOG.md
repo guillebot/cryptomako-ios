@@ -2,6 +2,12 @@
 
 Source release: [CryptoMako iOS 1.0 (build 112)](https://github.com/guillebot/cryptomako-ios/releases/tag/v1.0-build112).
 
+## Unreleased (tests, no new build)
+- File Provider tests: the extension's sources now also build as a SwiftPM library (CryptoMakoFileProviderKit), so swift test drives the real FileProviderExtension, enumerators and VaultIndex on the Mac host with an injected session. New suite Tests/CryptoMakoFileProviderTests: item mapping, nested and large listings, padded / unicode / .c9s names, change tracking and anchor expiry, create / modify / rename / move / delete and Trash, collisions, conflict copies, linking on re-import, fail-closed on lock and S3 errors, the extension's unlock checks, Mac and stock Cryptomator fixtures served through Files, what iOS writes opening with the Mac's rules, and a MinIO round trip.
+- Fix: Files showed (and was told after a download) each file's ciphertext size; it now gets the cleartext size.
+- Fix: adding or re-importing a vault (Add Vault, Scan Vault QR, paste) is also refused when a vault at the same endpoint, bucket and prefix is already on the device but its Files domain isn't recorded yet. The existing check by vault id (jti) is unchanged and applies whether that vault is locked or not; nothing is saved and no Files location is touched.
+- Test fix: the share inbox purge test wrote into the real App Group container and failed with EPERM on recent macOS; it uses a scratch folder now.
+
 ## Build 112
 - **Share Vault…** in an unlocked vault's **…** menu: after Face ID, Touch ID or the device passcode, shows every connection detail with copy buttons, the vault code and a QR code (error correction M). Secret key and password are hidden until revealed; a warning says the code gives full access to the vault and its bucket. Covered while the app is in the background, closed when the vault locks. Copies are device-only and expire from the clipboard after 60 s.
 - **Scan Vault QR** in Add Vault: camera (VisionKit DataScanner, AVFoundation fallback; works on iPad), a photo of the code (Vision), or a pasted vault code fills in the form; you still tap Add. Imports always add a new vault entry; a taken name becomes "Name 2". Virtual-hosted (pathStyle false) and non-HTTPS endpoints get a note.
