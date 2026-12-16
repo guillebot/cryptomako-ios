@@ -1,5 +1,6 @@
 import CryptoKit
 import CryptoMakoS3
+import CryptoMakoShared
 import Foundation
 
 // File Provider change tracking without an S3 change feed.
@@ -87,12 +88,38 @@ public struct ListingSnapshot: Codable, Equatable, Sendable {
         self.entries = entries
     }
 
-    /// Stored key + ETag + size for files; stored key + name for folders.
+    /// Stored key + ETag + size for files; stored key + hashed name for folders.
+    /// Folder names are stored as "h1:" + SHA-256 (hex), never cleartext (build 110, like
+    /// Mac 1.2.10). A rename still changes the version. Snapshots written by older builds
+    /// hold cleartext folder names; they are migrated on load (see ChangeTrackingStore).
     public static func version(of node: VaultNode) -> String {
         switch node.kind {
-        case .directory: return "\(node.ciphertextKey)|\(node.cleartextName)"
+        case .directory: return "\(node.ciphertextKey)|\(hashedName(node.cleartextName))"
         default: return "\(node.ciphertextKey)|\(node.eTag ?? "")|\(node.size ?? -1)"
         }
+    }
+
+    public static let hashPrefix = "h1:"
+
+    public static func hashedName(_ name: String) -> String {
+        hashPrefix + SHA256.hash(data: Data(name.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Directory item identifiers are "d:<parent>/<dirId>"; file ones carry the cipher name.
+    static func isDirectoryIdentifier(_ id: String) -> Bool { id.hasPrefix("d:") }
+
+    /// Replace cleartext folder names in an older snapshot with their hashes.
+    /// Returns true when something changed.
+    static func migrateCleartextNames(_ snapshot: inout ListingSnapshot) -> Bool {
+        var changed = false
+        for (id, version) in snapshot.entries where isDirectoryIdentifier(id) {
+            guard let bar = version.firstIndex(of: "|") else { continue }
+            let name = String(version[version.index(after: bar)...])
+            if name.hasPrefix(hashPrefix) { continue }
+            snapshot.entries[id] = String(version[..<bar]) + "|" + hashedName(name)
+            changed = true
+        }
+        return changed
     }
 
     /// Identifiers that are new or changed in next, and identifiers gone from it.
@@ -101,6 +128,30 @@ public struct ListingSnapshot: Codable, Equatable, Sendable {
         for (id, version) in next.entries where entries[id] != version { updated.insert(id) }
         let deleted = Set(entries.keys).subtracting(next.entries.keys)
         return (updated, deleted)
+    }
+}
+
+public extension ChangeTrackingStore {
+    /// Launch: rewrite every snapshot file an older build left with cleartext folder
+    /// names (for every vault), without waiting for Files to open the vault.
+    @discardableResult
+    static func migrateAllSnapshots(in directory: URL?) -> Int {
+        guard let directory,
+              let files = try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) else { return 0 }
+        var migrated = 0
+        for file in files where file.lastPathComponent.hasPrefix("changes-") && file.pathExtension == "json" {
+            guard let data = try? Data(contentsOf: file),
+                  var state = try? JSONDecoder().decode(ChangeTrackingState.self, from: data) else { continue }
+            var changed = false
+            for (dirId, var snapshot) in state.folders where ListingSnapshot.migrateCleartextNames(&snapshot) {
+                state.folders[dirId] = snapshot
+                changed = true
+            }
+            guard changed, let out = try? JSONEncoder().encode(state) else { continue }
+            try? out.write(to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            migrated += 1
+        }
+        return migrated
     }
 }
 
@@ -117,6 +168,7 @@ public struct ChangeTrackingState: Codable, Equatable, Sendable {
 public final class ChangeTrackingStore: @unchecked Sendable {
     public static let maxFolders = 200
     private let fileURL: URL?
+    private let domain: String
     private let lock = NSLock()
     private var cached: ChangeTrackingState?
 
@@ -124,6 +176,7 @@ public final class ChangeTrackingStore: @unchecked Sendable {
     public init(directory: URL?, domain: String) {
         let safe = domain.replacingOccurrences(of: "/", with: "_")
         fileURL = directory?.appendingPathComponent("changes-\(safe).json")
+        self.domain = domain
     }
 
     public func load() -> ChangeTrackingState {
@@ -135,29 +188,66 @@ public final class ChangeTrackingStore: @unchecked Sendable {
                 state = decoded
             }
             cached = state
-            return state
+            migrateIfNeeded()
+            return cached ?? state
+        }
+    }
+
+    private func loadLocked() -> ChangeTrackingState {
+        var state = ChangeTrackingState()
+        if let fileURL, let data = try? Data(contentsOf: fileURL),
+           let decoded = try? JSONDecoder().decode(ChangeTrackingState.self, from: data) {
+            state = decoded
+        }
+        cached = state
+        migrateIfNeeded()
+        return cached ?? state
+    }
+
+    /// Older builds stored cleartext folder names. Hash them in memory and rewrite the
+    /// file right away, so the cleartext is gone even if nothing else changes.
+    private func migrateIfNeeded() {
+        guard var state = cached else { return }
+        var changed = false
+        for (dirId, var snapshot) in state.folders where ListingSnapshot.migrateCleartextNames(&snapshot) {
+            state.folders[dirId] = snapshot
+            changed = true
+        }
+        guard changed else { return }
+        cached = state
+        write(state)
+    }
+
+    private func write(_ state: ChangeTrackingState) {
+        guard let fileURL else { return }
+        try? FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        if let data = try? JSONEncoder().encode(state) {
+            try? data.write(to: fileURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            excludeFromBackupIfNoTraces(fileURL)
         }
     }
 
     public func update(_ body: (inout ChangeTrackingState) -> Void) {
         lock.withLock {
-            var state = cached ?? {
-                if let fileURL, let data = try? Data(contentsOf: fileURL),
-                   let decoded = try? JSONDecoder().decode(ChangeTrackingState.self, from: data) { return decoded }
-                return ChangeTrackingState()
-            }()
+            if cached == nil { _ = loadLocked() }
+            var state = cached ?? ChangeTrackingState()
             body(&state)
             if state.recent.count > Self.maxFolders {
                 for dropped in state.recent[Self.maxFolders...] { state.folders[dropped] = nil }
                 state.recent = Array(state.recent.prefix(Self.maxFolders))
             }
             cached = state
-            guard let fileURL else { return }
-            try? FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-            if let data = try? JSONEncoder().encode(state) {
-                try? data.write(to: fileURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
-            }
+            write(state)
         }
+    }
+
+    /// "Leave no traces when locked": this vault's snapshots (cleartext folder names,
+    /// ciphertext keys, ETags) stay out of device and iCloud backups. An atomic write
+    /// replaces the file, so the flag is re-applied after every write.
+    private func excludeFromBackupIfNoTraces(_ fileURL: URL) {
+        guard case .profile(let profile) = VaultProfilesStore.resolve(domainIdentifier: domain), profile.leavesNoTracesWhenLocked else { return }
+        BackupExclusion.exclude(fileURL)
+        BackupExclusion.exclude(fileURL.deletingLastPathComponent())
     }
 }
 

@@ -24,10 +24,28 @@ struct ContentView: View {
         }
         .onChange(of: scenePhase, initial: true) { _, phase in
             if phase == .active {
-                Task { await list.importSharedFiles() }
+                Task {
+                    await list.retryDeferredClears()
+                    await list.importSharedFiles()
+                }
                 list.sceneBecameActive()
             } else {
                 list.sceneLeftForeground()
+                if phase == .background {
+                    // "Leave no traces when locked": lock and clear those vaults when the app
+                    // leaves the foreground. Ask iOS for time to finish the cleanup.
+                    let app = UIApplication.shared
+                    var taskID = UIBackgroundTaskIdentifier.invalid
+                    taskID = app.beginBackgroundTask(withName: "CryptoMako.leaveNoTraces") {
+                        if taskID != .invalid { app.endBackgroundTask(taskID) }
+                        taskID = .invalid
+                    }
+                    Task {
+                        await list.lockNoTracesVaultsOnBackground()
+                        if taskID != .invalid { app.endBackgroundTask(taskID) }
+                        taskID = .invalid
+                    }
+                }
             }
         }
     }
@@ -39,6 +57,7 @@ struct VaultListView: View {
     @EnvironmentObject private var list: VaultListModel
     @State private var showAddVault = false
     @State private var confirmStartOver = false
+    @State private var confirmLockAll = false
 
     var body: some View {
         List {
@@ -52,6 +71,13 @@ struct VaultListView: View {
                     Text("Vault List Can't Be Read")
                 } footer: {
                     Text("Start Over keeps the copy and creates a new, empty vault list. You can then add your vaults again; nothing in the buckets changes.")
+                }
+            }
+            if let notice = list.deferredClearNotice {
+                Section {
+                    Text(notice)
+                        .font(.footnote)
+                        .foregroundStyle(.orange)
                 }
             }
             if let problem = list.startupError {
@@ -114,7 +140,11 @@ struct VaultListView: View {
             if list.vaults.count > 1 {
                 ToolbarItem(placement: .topBarLeading) {
                     Button("Lock All") {
-                        Task { await list.lockAll() }
+                        if list.unlockedNoTracesVaults.isEmpty {
+                            Task { await list.lockAll() }
+                        } else {
+                            confirmLockAll = true
+                        }
                     }
                 }
             }
@@ -129,6 +159,15 @@ struct VaultListView: View {
         }
         .sheet(isPresented: $showAddVault) {
             AddVaultView()
+        }
+        .confirmationDialog(LeaveNoTracesText.confirmTitle(vaultName: list.unlockedNoTracesVaults.map(\.profile.name).joined(separator: "”, “")), isPresented: $confirmLockAll, titleVisibility: .visible) {
+            Button(LeaveNoTracesText.confirmButton, role: .destructive) {
+                Task { await list.lockAll() }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            let names = list.unlockedNoTracesVaults.map { "“\($0.profile.name)”" }.joined(separator: ", ")
+            Text("\(names) \(list.unlockedNoTracesVaults.count == 1 ? "has" : "have") “Leave no traces when locked” on. Downloaded and cached files for \(list.unlockedNoTracesVaults.count == 1 ? "this vault" : "these vaults") on this device will be deleted, including copies in the Files app. If some changes aren't saved to the bucket yet, those copies stay until they are. Nothing in the bucket is deleted.")
         }
         .confirmationDialog("Start over with a new vault list?", isPresented: $confirmStartOver, titleVisibility: .visible) {
             Button("Start Over", role: .destructive) { list.startOverAfterUnreadableStore() }
@@ -175,6 +214,36 @@ struct VaultDetailView: View {
     @EnvironmentObject private var model: VaultAppModel
     @EnvironmentObject private var list: VaultListModel
     @State private var keyBackupFolder: URL?
+    @State private var confirmLockAndClear = false
+    @State private var pendingCount: Int?
+    @State private var waitingForUploads = false
+
+    /// Manual Lock with "Leave no traces when locked": confirm (lists what is erased),
+    /// then wait up to 45 s for uploads. If changes are still pending, ask: Keep Waiting,
+    /// Lock Without Erasing, or Cancel.
+    private func lockAfterConfirmation() async {
+        waitingForUploads = true
+        model.statusMessage = "Locking: waiting for uploads to finish…"
+        let done = await model.waitForUploads()
+        waitingForUploads = false
+        if done {
+            await model.lock()
+        } else {
+            model.statusMessage = "Some changes haven't finished uploading."
+            pendingCount = await model.pendingChangeCount()
+        }
+    }
+
+    private func keepWaiting() async {
+        waitingForUploads = true
+        model.statusMessage = "Waiting for uploads to finish…"
+        while await model.pendingChangeCount() > 0 {
+            try? await Task.sleep(for: .seconds(2))
+            if !model.isUnlocked { waitingForUploads = false; return }
+        }
+        waitingForUploads = false
+        await model.lock()
+    }
 
     var body: some View {
         Group {
@@ -188,6 +257,24 @@ struct VaultDetailView: View {
         .navigationTitle(model.profile.name)
         .navigationBarTitleDisplayMode(.inline)
         .onAppear { list.noteActive(model.id) }
+        .confirmationDialog(LeaveNoTracesText.confirmTitle(vaultName: model.profile.name), isPresented: $confirmLockAndClear, titleVisibility: .visible) {
+            Button(LeaveNoTracesText.confirmButton, role: .destructive) {
+                Task { await lockAfterConfirmation() }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text(LeaveNoTracesText.confirmMessage)
+        }
+        .alert(
+            LeaveNoTracesText.pendingTitle(count: pendingCount ?? 0, vaultName: model.profile.name),
+            isPresented: Binding(get: { pendingCount != nil }, set: { if !$0 { pendingCount = nil } })
+        ) {
+            Button(LeaveNoTracesText.keepWaiting) { Task { await keepWaiting() } }
+            Button(LeaveNoTracesText.lockWithoutErasing) { Task { await model.lockWithoutErasing() } }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text(LeaveNoTracesText.pendingMessage)
+        }
         .toolbar {
             if case .browsing = model.phase {
                 ToolbarItem(placement: .topBarTrailing) {
@@ -203,7 +290,13 @@ struct VaultDetailView: View {
                     .accessibilityLabel("More")
                 }
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button("Lock") { Task { await model.lock() } }
+                    Button("Lock") {
+                        if model.leavesNoTraces {
+                            confirmLockAndClear = true
+                        } else {
+                            Task { await model.lock() }
+                        }
+                    }
                 }
             }
         }
@@ -342,6 +435,16 @@ struct VaultOptionsSection: View {
                 get: { model.profile.staysInFilesWhenAppCloses },
                 set: { model.setKeepInFiles($0) }
             ))
+            .disabled(model.leavesNoTraces)
+            if model.leavesNoTraces {
+                Text(LeaveNoTracesText.keepInFilesDisabledNote)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+            Toggle(LeaveNoTracesText.settingLabel, isOn: Binding(
+                get: { model.leavesNoTraces },
+                set: { model.setLeaveNoTraces($0) }
+            ))
             Button {
                 newFilesName = model.profile.finderName ?? ""
                 showFilesName = true
@@ -373,7 +476,7 @@ struct VaultOptionsSection: View {
         } header: {
             Text("Vault")
         } footer: {
-            Text("Locking removes this vault from the Files app, and iOS deletes its downloaded copies. Unlocking adds it back. With Keep in Files off, the Files app can open this vault only after you unlock it here since the device last restarted. Back Up Vault Key copies the two key files without decrypting them and works while locked.")
+            Text("\(LeaveNoTracesText.settingLabel): \(LeaveNoTracesText.settingHelp)\n\nLocking removes this vault from the Files app, and iOS deletes its downloaded copies. Unlocking adds it back. With Keep in Files off, the Files app can open this vault only after you unlock it here since the device last restarted. Back Up Vault Key copies the two key files without decrypting them and works while locked.")
         }
         .alert("Rename Vault", isPresented: $showRename) {
             TextField("Name", text: $newName)
