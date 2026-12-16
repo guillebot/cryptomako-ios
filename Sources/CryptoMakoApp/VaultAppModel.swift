@@ -23,7 +23,9 @@ final class VaultAppModel: ObservableObject, Identifiable {
     @Published var password: String = ""
     @Published var phase: Phase = .locked
     @Published var nodes: [VaultNode] = []
-    @Published var pathStack: [(name: String, dirId: String)] = []
+    @Published var pathStack: [(name: String, dirId: String)] = [] {
+        didSet { pollSchedule.folderOpened() }
+    }
     @Published var statusMessage: String = ""
     @Published var previewText: String?
     @Published var previewTitle: String?
@@ -59,6 +61,7 @@ final class VaultAppModel: ObservableObject, Identifiable {
     private var backupTask: Task<Void, Never>?
     private let remoteProbe = RemoteChangeProbe()
     private var probing = false
+    private(set) var pollSchedule = RemotePollSchedule()
 
     var currentDirId: String {
         pathStack.last?.dirId ?? ""
@@ -184,6 +187,7 @@ final class VaultAppModel: ObservableObject, Identifiable {
         phase = .browsing
         AppUnlockMarker.markUnlocked(vaultID: profile.id)
         remoteProbe.reset()
+        pollSchedule.reset()
         do {
             try await reloadListing()
             statusMessage = "Unlocked."
@@ -193,6 +197,7 @@ final class VaultAppModel: ObservableObject, Identifiable {
         }
         await registerFileProviderDomainIfNeeded()
         await signalFileProviderRefresh()
+        await pollRemoteChanges()
     }
 
     /// Update the profile copy after the list changed it (e.g. domain adoption).
@@ -233,9 +238,11 @@ final class VaultAppModel: ObservableObject, Identifiable {
             statusMessage = "Unlocked."
             AppUnlockMarker.markUnlocked(vaultID: profile.id)
             remoteProbe.reset()
+            pollSchedule.reset()
             list?.noteActive(profile.id)
             await registerFileProviderDomainIfNeeded()
             await signalFileProviderRefresh()
+            await pollRemoteChanges()
             _ = ShareInbox.purgeStale()
             await importShareInbox(includeUnassigned: true)
         } catch {
@@ -268,6 +275,7 @@ final class VaultAppModel: ObservableObject, Identifiable {
         statusMessage = "Locking…"
         AppUnlockMarker.clear(vaultID: profile.id)
         remoteProbe.reset()
+        pollSchedule.reset()
         // 3) Scrub open/preview temps (secrets stay in Keychain).
         Self.scrubOpenTemps()
         // 4) Unregister Files domain and await so Lock is durable before return.
@@ -949,11 +957,13 @@ final class VaultAppModel: ObservableObject, Identifiable {
         await signalFileProviderRefresh()
     }
 
-    /// Foreground poll (every 30 s while active): one LIST per open folder and per
-    /// folder Files has listed, plus the vault identity. Signals Files and refreshes
-    /// the in-app listing only when something actually differs.
+    /// One remote check (RemotePollSchedule decides when): one LIST per open folder and
+    /// per folder Files has listed, plus the vault identity. Signals Files and refreshes
+    /// the in-app listing only when something actually differs. Skipped when the last
+    /// check was under 15 s ago.
     func pollRemoteChanges() async {
         guard isUnlocked, !probing, !settings.isLocal, let session else { return }
+        guard pollSchedule.canCheck(now: Date()) else { return }
         probing = true
         defer { probing = false }
         var folders = [currentDirId]
@@ -961,7 +971,15 @@ final class VaultAppModel: ObservableObject, Identifiable {
             let tracked = ChangeTrackingStore(directory: AppIdentifiers.fileProviderChangesDirectory, domain: domainID).load().recent
             folders += tracked.prefix(32)
         }
-        guard (try? await remoteProbe.check(session: session, folders: folders)) == true else { return }
+        let changed: Bool
+        do {
+            changed = try await remoteProbe.check(session: session, folders: folders)
+        } catch {
+            pollSchedule.record(.failed, at: Date())
+            return
+        }
+        pollSchedule.record(changed ? .changed : .unchanged, at: Date())
+        guard changed else { return }
         await signalFileProviderRefresh()
         if !isBusy { try? await reloadListing() }
     }

@@ -75,7 +75,10 @@ final class VaultListModel: ObservableObject {
         reloadBackupSources()
         _ = ShareInbox.purgeStale()
         guard unreadable == nil else { return }
-        Task { await self.adoptLegacyDomainIfNeeded() }
+        Task {
+            await self.adoptLegacyDomainIfNeeded()
+            await self.renameFilesDomainsIfNeeded()
+        }
         Task { await self.unlockOnLaunch() }
     }
 
@@ -249,20 +252,25 @@ final class VaultListModel: ObservableObject {
     // MARK: Remote change pickup
 
     private var pollTask: Task<Void, Never>?
-    static let remotePollInterval: Duration = .seconds(30)
 
-    /// Foreground: signal Files for every unlocked vault, then poll every 30 s while
-    /// the app stays active. Nothing runs in the background.
+    /// Foreground: signal Files and check every unlocked vault right away, then keep
+    /// checking on each vault's RemotePollSchedule (30 s, 60 s while idle, up to 5 min
+    /// backoff when offline). Nothing runs in the background.
     func sceneBecameActive() {
-        for vault in vaults where vault.isUnlocked {
-            Task { await vault.refreshFilesFromRemote() }
-        }
         pollTask?.cancel()
         pollTask = Task { [weak self] in
+            guard let self else { return }
+            for vault in self.vaults where vault.isUnlocked {
+                await vault.refreshFilesFromRemote()
+                await vault.pollRemoteChanges()
+            }
             while !Task.isCancelled {
-                try? await Task.sleep(for: Self.remotePollInterval)
-                guard !Task.isCancelled, let self else { return }
-                for vault in self.vaults where vault.isUnlocked {
+                let now = Date()
+                let unlocked = self.vaults.filter(\.isUnlocked)
+                let delay = unlocked.map { $0.pollSchedule.nextDelay(now: now) }.min() ?? RemotePollSchedule.base
+                try? await Task.sleep(for: .seconds(max(1, delay)))
+                guard !Task.isCancelled else { return }
+                for vault in self.vaults where vault.isUnlocked && vault.pollSchedule.isDue(now: Date()) {
                     await vault.pollRemoteChanges()
                 }
             }
@@ -272,6 +280,18 @@ final class VaultListModel: ObservableObject {
     func sceneLeftForeground() {
         pollTask?.cancel()
         pollTask = nil
+    }
+
+    /// Existing Files locations get the vault's current name ("CryptoMako - <vault
+    /// name>" unless the user chose one) in place: same identifier, so downloaded
+    /// copies stay. Only domains a vault claims; never removes anything.
+    private func renameFilesDomainsIfNeeded() async {
+        guard let existing = try? await NSFileProviderManager.domains() else { return }
+        let registered = existing.map { FilesDomainNaming.Registered(identifier: $0.identifier.rawValue, displayName: $0.displayName) }
+        for (identifier, name) in FilesDomainNaming.renames(registered: registered, profiles: store.profiles) {
+            let domain = NSFileProviderDomain(identifier: NSFileProviderDomainIdentifier(identifier), displayName: name)
+            try? await NSFileProviderManager.add(domain)
+        }
     }
 
     /// Lock every vault (each removes only its own Files location).
