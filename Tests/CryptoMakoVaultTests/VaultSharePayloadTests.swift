@@ -65,7 +65,7 @@ final class VaultSharePayloadTests: XCTestCase {
     }
 
     func testEmptyRegionFallsBackToDefault() throws {
-        let json = #"{"v":1,"endpoint":"https://e","region":"","bucket":"b","accessKeyId":"ak","secretAccessKey":"sk","vaultPassword":"pw"}"#
+        let json = #"{"v":1,"name":"N","endpoint":"https://e","region":"","bucket":"b","accessKeyId":"ak","secretAccessKey":"sk","vaultPassword":"pw"}"#
         XCTAssertEqual(try VaultSharePayload.decode(text(json)).region, "us-east-1")
     }
 
@@ -75,7 +75,7 @@ final class VaultSharePayloadTests: XCTestCase {
     }
 
     func testRejectsNewerVersions() {
-        let json = #"{"v":2,"endpoint":"https://e","bucket":"b","accessKeyId":"ak","secretAccessKey":"sk","vaultPassword":"pw"}"#
+        let json = #"{"v":2,"name":"N","endpoint":"https://e","bucket":"b","accessKeyId":"ak","secretAccessKey":"sk","vaultPassword":"pw"}"#
         XCTAssertThrowsError(try VaultSharePayload.decode(text(json))) {
             XCTAssertEqual($0 as? VaultSharePayload.DecodeError, .unsupportedVersion(2))
         }
@@ -85,8 +85,8 @@ final class VaultSharePayloadTests: XCTestCase {
     }
 
     func testRejectsMissingRequiredFields() {
-        for key in ["endpoint", "bucket", "accessKeyId", "secretAccessKey", "vaultPassword"] {
-            var obj: [String: Any] = ["v": 1, "endpoint": "https://e", "bucket": "b", "accessKeyId": "ak",
+        for key in ["name", "endpoint", "bucket"] {
+            var obj: [String: Any] = ["v": 1, "name": "N", "endpoint": "https://e", "bucket": "b", "accessKeyId": "ak",
                                       "secretAccessKey": "sk", "vaultPassword": "pw"]
             obj.removeValue(forKey: key)
             let data = try! JSONSerialization.data(withJSONObject: obj)
@@ -98,22 +98,76 @@ final class VaultSharePayloadTests: XCTestCase {
         }
     }
 
-    func testRejectsOldPasswordKey() {
-        let json = #"{"v":1,"endpoint":"https://e","bucket":"b","accessKeyId":"ak","secretAccessKey":"sk","password":"pw"}"#
-        XCTAssertThrowsError(try VaultSharePayload.decode(text(json))) {
-            XCTAssertEqual($0 as? VaultSharePayload.DecodeError, .missingField("vaultPassword"))
+    func testPasswordKeyIsVaultPassword() throws {
+        // "password" is not a spec key: ignored, so vaultPassword reads as "".
+        let json = #"{"v":1,"name":"N","endpoint":"https://e","bucket":"b","password":"pw"}"#
+        let p = try VaultSharePayload.decode(text(json))
+        XCTAssertEqual(p.vaultPassword, "")
+        XCTAssertEqual(p.accessKeyId, "")
+        XCTAssertEqual(p.secretAccessKey, "")
+    }
+
+    func testMissingVersionMeansOne() throws {
+        let json = #"{"name":"N","endpoint":"https://e","bucket":"b"}"#
+        XCTAssertEqual(try VaultSharePayload.decode(text(json)).bucket, "b")
+    }
+
+    // MARK: - Shared vectors (main repo fixtures/vault-share/v1.json)
+
+    private struct Vectors: Decodable {
+        struct Vector: Decodable {
+            let name: String
+            let payload: String
+            let json: String
+            let fields: Fields
+        }
+        struct Fields: Decodable {
+            let v: Int
+            let name, endpoint, region, bucket, prefix: String
+            let pathStyle: Bool
+            let accessKeyId, secretAccessKey, vaultPassword: String
+        }
+        let vectors: [Vector]
+    }
+
+    private func loadVectors() throws -> [Vectors.Vector] {
+        let url = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("fixtures/vault-share/v1.json")
+        return try JSONDecoder().decode(Vectors.self, from: Data(contentsOf: url)).vectors
+    }
+
+    func testSharedVectorsDecode() throws {
+        let vectors = try loadVectors()
+        XCTAssertEqual(vectors.count, 3)
+        for vec in vectors {
+            let p = try VaultSharePayload.decode(vec.payload)
+            let f = vec.fields
+            XCTAssertEqual(f.v, 1, vec.name)
+            XCTAssertEqual(p, VaultSharePayload(name: f.name, endpoint: f.endpoint, region: f.region, bucket: f.bucket,
+                                                prefix: f.prefix, pathStyle: f.pathStyle, accessKeyId: f.accessKeyId,
+                                                secretAccessKey: f.secretAccessKey, vaultPassword: f.vaultPassword), vec.name)
+            XCTAssertEqual(try VaultSharePayload.decode(vec.json), p, vec.name)
+            XCTAssertFalse(vec.payload.hasSuffix("="), vec.name)
         }
     }
 
-    func testRejectsMissingVersionAndWrongTypes() {
-        XCTAssertThrowsError(try VaultSharePayload.decode(text(#"{"endpoint":"https://e"}"#))) {
-            XCTAssertEqual($0 as? VaultSharePayload.DecodeError, .missingField("v"))
+    func testEncodesFullVectorByteForByte() throws {
+        let full = try XCTUnwrap(loadVectors().first { $0.name == "full" })
+        let p = try VaultSharePayload.decode(full.payload)
+        XCTAssertEqual(p.text, full.payload)
+        XCTAssertEqual(String(decoding: p.jsonData(), as: UTF8.self), full.json)
+    }
+
+    func testRejectsWrongTypes() {
+        XCTAssertThrowsError(try VaultSharePayload.decode(text(#"{"v":"1","name":"N","endpoint":"https://e","bucket":"b"}"#))) {
+            XCTAssertEqual($0 as? VaultSharePayload.DecodeError, .wrongType("v"))
         }
-        let badPath = #"{"v":1,"endpoint":"https://e","bucket":"b","accessKeyId":"ak","secretAccessKey":"sk","vaultPassword":"pw","pathStyle":"yes"}"#
+        let badPath = #"{"v":1,"name":"N","endpoint":"https://e","bucket":"b","accessKeyId":"ak","secretAccessKey":"sk","vaultPassword":"pw","pathStyle":"yes"}"#
         XCTAssertThrowsError(try VaultSharePayload.decode(text(badPath))) {
             XCTAssertEqual($0 as? VaultSharePayload.DecodeError, .wrongType("pathStyle"))
         }
-        let badBucket = #"{"v":1,"endpoint":"https://e","bucket":5,"accessKeyId":"ak","secretAccessKey":"sk","vaultPassword":"pw"}"#
+        let badBucket = #"{"v":1,"name":"N","endpoint":"https://e","bucket":5,"accessKeyId":"ak","secretAccessKey":"sk","vaultPassword":"pw"}"#
         XCTAssertThrowsError(try VaultSharePayload.decode(text(badBucket))) {
             XCTAssertEqual($0 as? VaultSharePayload.DecodeError, .wrongType("bucket"))
         }
@@ -171,6 +225,10 @@ final class VaultSharePayloadTests: XCTestCase {
         p.endpoint = "http://10.0.0.5:9000"
         XCTAssertTrue(p.importNotes.contains { $0.contains("https") })
         XCTAssertTrue(sample.importNotes.isEmpty)
+        p = sample
+        p.secretAccessKey = ""
+        p.vaultPassword = ""
+        XCTAssertEqual(p.importNotes, ["The code doesn't include the secret access key, vault password. Enter it below."])
     }
 }
 

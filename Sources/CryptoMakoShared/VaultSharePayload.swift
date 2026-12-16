@@ -6,8 +6,10 @@ import Foundation
 ///
 /// Text form (QR and copy): `cryptomako-vault:1:<base64url, no padding, of UTF-8 JSON>`.
 /// JSON keys: v, name, endpoint, region, bucket, prefix, pathStyle, accessKeyId,
-/// secretAccessKey, vaultPassword. Unknown keys are ignored; missing prefix, region or
-/// pathStyle take the defaults below.
+/// secretAccessKey, vaultPassword. Required: name, endpoint, bucket. Missing v means 1
+/// (any other value is rejected); missing prefix / region / pathStyle are "" / us-east-1 /
+/// true; missing accessKeyId / secretAccessKey / vaultPassword are "". Unknown keys are
+/// ignored. Test vectors: fixtures/vault-share/v1.json (copied from the main repo).
 ///
 /// The payload holds the S3 secret and the vault password: never log it.
 public struct VaultSharePayload: Equatable, Sendable {
@@ -130,9 +132,8 @@ public struct VaultSharePayload: Equatable, Sendable {
                 throw DecodeError.wrongType("v")
             }
             guard version == currentVersion else { throw DecodeError.unsupportedVersion(version) }
-        } else {
-            throw DecodeError.missingField("v")
         }
+        // A missing "v" means version 1 (spec).
 
         func string(_ key: String, required: Bool, default def: String = "") throws -> String {
             guard let value = obj[key], !(value is NSNull) else {
@@ -154,15 +155,15 @@ public struct VaultSharePayload: Equatable, Sendable {
         let region = try string("region", required: false, default: defaultRegion)
 
         return VaultSharePayload(
-            name: try string("name", required: false),
+            name: try string("name", required: true),
             endpoint: try string("endpoint", required: true),
             region: region.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? defaultRegion : region,
             bucket: try string("bucket", required: true),
             prefix: try string("prefix", required: false, default: defaultPrefix),
             pathStyle: pathStyle,
-            accessKeyId: try string("accessKeyId", required: true),
-            secretAccessKey: try string("secretAccessKey", required: true),
-            vaultPassword: try string("vaultPassword", required: true)
+            accessKeyId: try string("accessKeyId", required: false),
+            secretAccessKey: try string("secretAccessKey", required: false),
+            vaultPassword: try string("vaultPassword", required: false)
         )
     }
 
@@ -240,6 +241,11 @@ extension VaultSharePayload {
     /// Things to tell the person before they add the vault (not errors).
     public var importNotes: [String] {
         var notes: [String] = []
+        let missing = [("access key ID", accessKeyId), ("secret access key", secretAccessKey), ("vault password", vaultPassword)]
+            .filter { $0.1.isEmpty }.map(\.0)
+        if !missing.isEmpty {
+            notes.append("The code doesn't include the \(missing.joined(separator: ", ")). Enter it below.")
+        }
         if !pathStyle {
             notes.append("The shared vault uses virtual-hosted addressing; CryptoMako for iPhone and iPad always uses path-style requests. Most S3 services accept both.")
         }
