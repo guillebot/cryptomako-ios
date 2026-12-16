@@ -1,5 +1,8 @@
 # App Store Connect / TestFlight checklist (CryptoMako iOS)
 
+> **Current status (2026-12-16):** marketing version 1.0.0, latest build 111. Builds go to TestFlight. **Version 1.0 is not released on the App Store** (App Store Connect state: Prepare for Submission). Builds 102, 103 and 105 are in external beta testing; 107 is waiting for beta review; 106 and 108–111 are uploaded and in the external testers group but not yet submitted for beta review. Uploads use the App Store Connect API key flags. The dated notes below are the history from the first uploads.
+
+
 Team **H4K6YW7MQM**. Bundles:
 
 | Target | Bundle ID |

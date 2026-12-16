@@ -4,35 +4,92 @@
   <img src="docs/assets/brand/icon-1024.png" alt="CryptoMako" width="160" height="160" />
 </p>
 
-
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPL%20v3-blue.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-iOS%2017%2B-black.svg)](https://github.com/guillebot/cryptomako-ios)
 [![Swift](https://img.shields.io/badge/Swift-5.10%2B-orange.svg)](https://swift.org)
 
-**Point CryptoMako at any S3-compatible bucket over HTTPS, unlock a [Cryptomator](https://cryptomator.org) format-8 vault, browse / open / write plaintext files on iPhone and iPad, share into the vault, and back up on-device folders.**
+CryptoMako opens a [Cryptomator](https://cryptomator.org) format-8 vault stored on any S3-compatible bucket over HTTPS. On iPhone and iPad you browse and work with the files in cleartext, while the bucket only ever holds encrypted file names and contents.
 
-Sibling of the macOS app **[guillebot/cryptomako](https://github.com/guillebot/cryptomako)**. Same vault format, same SigV4 object store, AGPLv3. Ciphertext stays on the object store; decryption is in-process. Secrets live in the **Keychain** only.
+It's the iOS sibling of **[guillebot/cryptomako](https://github.com/guillebot/cryptomako)** (macOS, Windows, Linux). Same vault format, same SigV4 object store, AGPLv3. Decryption happens on the device. The S3 secret key and the vault password are kept in the **Keychain** only.
 
 ## Status
 
-| Milestone | Scope |
-|-----------|--------|
-| **M0** | Shared cores: `CryptoMakoS3`, `CryptoMakoShared`, `CryptoMakoVault` |
-| **M1** | Unlock + browse + download/open; connection UI; HTTPS/ATS only |
-| **M2** | Light writes (create folder / upload / delete) — fail-closed against remote |
-| **M3** | Files provider (Files app location) + Share extension → inbox → vault |
-| **M4** | On-device folder backup into `Backups/…` with excludes |
+- Marketing version **1.0.0**, current build **111**. Requires iOS / iPadOS 17 or later.
+- Distributed to testers through **TestFlight**. **Version 1.0 is not released on the App Store** (its App Store Connect state is "Prepare for Submission").
+- TestFlight as of 2026-12-16: builds 102, 103 and 105 are in external beta testing. Build 107 is waiting for Apple's beta review. Builds 106 and 108–111 are uploaded and added to the external testers group, but haven't been submitted for beta review yet.
+- See [CHANGELOG.md](CHANGELOG.md) for what each build changed, and [docs/asc-checklist.md](docs/asc-checklist.md) for the App Store Connect history.
 
-See [docs/ios-milestones.md](docs/ios-milestones.md) and [docs/asc-checklist.md](docs/asc-checklist.md) (TestFlight / ASC).
+## Features
 
-**Version:** 1.0.0 (product-complete for TestFlight / App Store Connect upload in a later pass).
+### Vaults
+
+- **Multiple vaults.** The vault list shows every vault; each one is unlocked, locked and configured separately. **Add Vault** opens an existing vault or creates a new format-8 vault (**Open Existing Vault** / **Create New Vault**). **Lock All** locks every unlocked vault.
+- **S3 over HTTPS only.** The endpoint must be `https://` (App Transport Security; no cleartext HTTP). A **local folder** storage mode exists for testing in the Simulator.
+- **Back Up Vault Key…** copies the vault's two key files (`masterkey.cryptomator` and `vault.cryptomator`) without decrypting them, and works while the vault is locked.
+- Per-vault options: **Unlock when the app opens**, **Keep in Files after CryptoMako closes** (on by default), **Leave no traces when locked**, **Name in Files…**, **Rename…**, **Remove Vault from This Device…** (never deletes anything in the bucket).
+
+### In-app browser
+
+Browse folders, preview files, create folders, upload files (**Upload Files…**), import files shared to the vault, and delete. Uploads never overwrite silently: if the name is taken, the file is saved as `name 2.ext`, `name 3.ext`, … Renaming and moving files and folders is done in the Files app.
+
+### Files app
+
+- Each unlocked vault appears as its own location in the Files app, named **"CryptoMako - &lt;vault name&gt;"** (for example "CryptoMako - Photos"). The vault carried over from an older single-vault install is named "CryptoMako - Vault". **Name in Files…** sets a custom name per vault; existing locations are renamed in place.
+- In Files you can open, download, edit, upload, create folders, rename, move and delete. Writes are fail-closed: Files only reports success after the change is saved to the bucket.
+- Edits are conditional on the version you opened. If another device changed the file first, your version is kept next to it as `name (Conflict from <device> YYYY-MM-DD HHmm).ext`, so nothing is lost.
+- Locking a vault removes its Files location, and iOS deletes the downloaded copies. With **Keep in Files after CryptoMako closes** off, Files can open the vault only after you unlock it in CryptoMako since the device last restarted.
+
+### Vault Trash
+
+- **Delete** in the app and in the Files app moves the item into a normal encrypted folder `CryptoMako Trash` at the top of the vault, the same folder CryptoMako for Mac uses. It's created the first time something is deleted. Nothing is removed from the bucket.
+- Deleting moves the item; file contents aren't touched, and a folder moves together with everything inside it.
+- If the name is already taken in the trash, the item becomes `name 2.ext`, `name 3.ext`, …
+- Deleting something that's already inside the trash, or the trash folder itself, is permanent. The app asks **"Delete permanently?"** first.
+- To restore an item, move it out of `CryptoMako Trash` (for example in the Files app). The original location isn't recorded.
+- The trash is never emptied automatically. **Empty Trash** (shown at the top of the vault once the trash exists, and inside the trash) permanently deletes everything in it after a confirmation.
+- In Backup / Sync, **Sync** removes files from `Backups/<folder>/` that are gone from the device directly, not through the trash.
+
+### Changes from other devices
+
+While the app is in the foreground and a vault is unlocked, CryptoMako checks the bucket for changes made on other devices: every 30 seconds, stretching to 60 seconds while nothing changes; backing off up to 5 minutes when offline or on errors; back to 30 seconds after any change or when a folder is opened; right away on unlock and when the app comes to the foreground; never twice within 15 seconds. The Files app is told about added, changed, deleted and renamed items, including after the Files extension restarts. This matches CryptoMako for Mac 1.2.9.
+
+### Leave no traces when locked
+
+A per-vault setting, **off by default**, that can be turned on or off for an existing vault at any time.
+
+- When the vault locks, CryptoMako erases what it left on this device: downloaded copies in the Files app, the Files app's folder listings for the vault, cached folder listings, temporary files, transfer history and files shared to the vault. Its caches are also kept out of device and iCloud backups.
+- **Lock** asks **"Lock and Erase"** and lists what will be erased. It waits up to 45 seconds for changes still uploading. If they haven't finished, it offers **Keep Waiting**, **Lock Without Erasing** or **Cancel**. Changes are never dropped.
+- Vaults with the setting on also lock and erase when the app leaves the foreground, and are erased when the app launches. If uploads are still pending then, the erase waits until they're saved.
+- While the setting is on, **Keep in Files after CryptoMako closes** stays off.
+- Nothing is deleted from the bucket. The vault's connection settings and its saved secret key and password stay on the device.
+- Limits: copies already opened, shared or exported to other apps can't be reached, nor can device or iCloud backups made while files were downloaded, or swap. Files are deleted, not overwritten; iOS already encrypts the device's storage.
+
+### Share sheet
+
+Share files from other apps to **CryptoMako**. If there is more than one vault, the share sheet asks **"Save to Which Vault?"**. The files are staged in the shared App Group (excluded from backups, removed if still unimported after 24 hours) and imported into that vault the next time CryptoMako is open with it unlocked, or with **Import Shared Files**.
+
+### Backup of on-device content
+
+In a vault's browser, **Backup / Sync** lets you add folders from the device (**Back Up a Folder…**). Files are encrypted into `Backups/<folder>/` in the vault.
+
+- **Back Up** copies new and changed files and never deletes anything.
+- **Sync** also removes files from `Backups/<folder>/` in the vault that are no longer in the folder on the device. Nothing on the device is ever deleted.
+- Several folders can be backed up into one vault, and folders can go to different vaults. Overlapping folders get a warning.
+- Junk is skipped by default: `node_modules`, `.git`, `__pycache__`, `.venv`, `.DS_Store`, `Thumbs.db`, `*.pyc` and similar (`BackupSyncExcludes`).
+- Unchanged files are skipped on later runs. Lock cancels a running backup.
+
+### Vault format and interoperability
+
+- Cryptomator **format 8** (AES-SIV file names, AES-GCM contents), through [cryptolib-swift](https://github.com/cryptomator/cryptolib-swift).
+- Long names are written in the padded `.c9s` form. Names written without padding by older Windows builds are still read.
+- `dirid.c9r` is written encrypted, as stock Cryptomator does. Encrypted, plain-text and empty `dirid.c9r` files are all read.
+- Tests open vaults written by the Linux CLI, the macOS app, this iOS app and stock Cryptomator, and read the unpadded-name fixture. The vault list format (`vaults.json`) is shared with the desktop apps.
+- The vault trash folder is shared with CryptoMako for Mac.
 
 ## Open in Xcode
 
 ```bash
 cd ~/dev/cryptomako-ios
-# optional: refresh golden fixtures from the macOS sibling
-cp -R ../cryptomako/fixtures/PASSWORD ../cryptomako/fixtures/vault fixtures/
 xcodegen generate   # needs brew install xcodegen
 open CryptoMako.xcodeproj
 ```
@@ -44,43 +101,38 @@ open CryptoMako.xcodeproj
 - **Team ID:** `H4K6YW7MQM`
 - Select an iOS 17+ Simulator or device, then Run.
 
-### Local fixture unlock (Simulator)
+### Local folder unlock (Simulator, testing)
 
-1. Choose **Local fixtures**.
-2. Vault path: absolute path of `fixtures/vault`, e.g. `/Users/guille/dev/cryptomako-ios/fixtures/vault`
-3. Password: contents of `fixtures/PASSWORD` (copy from the macOS repo).
-4. Unlock → browse; **New folder / Upload / Delete** mutate the local DirectoryObjectStore tree (fail-closed after put/delete).
+1. In **Add Vault**, set Storage to **Local folder (testing)**.
+2. Vault path: absolute path of a local vault folder, e.g. `/Users/<you>/dev/cryptomako-ios/fixtures/vault`.
+3. Enter the vault password and unlock. The Files app doesn't serve local-folder vaults.
 
-### S3 unlock + Files
-
-Endpoint must be `https://…` (ATS). After unlock, a **CryptoMako** location is registered for the Files app (device / proper provisioning). Writes and Files provider commits are fail-closed: UI success only after remote put/delete.
-
-### Share into vault
-
-Share sheet → **CryptoMako** stages files into the App Group inbox. With the app unlocked (or on next foreground), they import into the **current** vault directory.
-
-### Backup folder
-
-Browse → **Backup folder into vault…** → pick a folder. Files are encrypted under `Backups/<folderName>/…` with the same excludes as macOS (`BackupSyncExcludes`: `.DS_Store`, `node_modules`, etc.).
-
-## Build libraries / tests
+## Build and tests
 
 ```bash
 cd ~/dev/cryptomako-ios
 swift test
+scripts/coverage.sh --integration   # includes MinIO, started by scripts/minio-test.sh
 xcodegen generate
 xcodebuild -project CryptoMako.xcodeproj -scheme CryptoMako \
-  -destination 'platform=iOS Simulator,name=iPhone 16' -configuration Debug build
+  -destination 'generic/platform=iOS Simulator' -configuration Debug build
 ```
 
-Coverage and the S3 integration suites (in-process FakeS3 always; local MinIO opt-in): see [Tests/README.md](Tests/README.md) and `scripts/coverage.sh [--integration] [--files]`.
+See [Tests/README.md](Tests/README.md) for the test suites. The Simulator can't run the UI tests.
 
 ## Device run
 
-1. Register App Group `group.net.gschimmel.cryptomako.ios` and bundle IDs on the Apple Developer team `H4K6YW7MQM` (or let Xcode manage automatically).
-2. Plug in iPhone/iPad → select your Team → Run.
-3. Unlock against HTTPS S3; confirm Files → Browse → CryptoMako.
+1. Register App Group `group.net.gschimmel.cryptomako.ios` and the bundle IDs on the Apple Developer team `H4K6YW7MQM` (or let Xcode manage them automatically).
+2. Plug in the iPhone or iPad, select your team, and Run.
+3. Unlock a vault on HTTPS S3, then check Files → Browse for "CryptoMako - &lt;vault name&gt;".
+
+## Docs
+
+- [CHANGELOG.md](CHANGELOG.md)
+- [docs/ios-milestones.md](docs/ios-milestones.md): original milestones M0–M4
+- [docs/asc-checklist.md](docs/asc-checklist.md): App Store Connect / TestFlight history
+- [docs/security-review-2026-09-23.md](docs/security-review-2026-09-23.md): security review from the early builds
 
 ## License
 
-**AGPL-3.0** — same as [guillebot/cryptomako](https://github.com/guillebot/cryptomako). Including paid distribution.
+**AGPL-3.0**, same as [guillebot/cryptomako](https://github.com/guillebot/cryptomako). This includes paid distribution.
