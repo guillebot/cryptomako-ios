@@ -833,6 +833,8 @@ struct BrowseView: View {
     @State private var showFolderPicker = false
     @State private var pendingDelete: VaultNode?
     @State private var showDeleteConfirm = false
+    @State private var deleteIsPermanent = false
+    @State private var showEmptyTrashConfirm = false
 
     var body: some View {
         List {
@@ -861,7 +863,10 @@ struct BrowseView: View {
                         Spacer()
                         Button(role: .destructive) {
                             pendingDelete = node
-                            showDeleteConfirm = true
+                            Task {
+                                deleteIsPermanent = await model.deleteIsPermanent(node)
+                                showDeleteConfirm = true
+                            }
                         } label: {
                             Image(systemName: "trash")
                                 .foregroundStyle(.red)
@@ -872,6 +877,8 @@ struct BrowseView: View {
                     }
                 }
             }
+
+            TrashSection(showEmptyTrashConfirm: $showEmptyTrashConfirm)
 
             Section("Backup / Sync") {
                 Picker("Transfer mode", selection: Binding(
@@ -1027,11 +1034,13 @@ struct BrowseView: View {
             Text("The folder appears once it's saved to the bucket.")
         }
         .confirmationDialog(
-            "Delete \(pendingDelete?.cleartextName ?? "item")?",
+            deleteIsPermanent
+                ? "Delete permanently?"
+                : "Move \(pendingDelete?.cleartextName ?? "item") to \(VaultSession.trashFolderName)?",
             isPresented: $showDeleteConfirm,
             titleVisibility: .visible
         ) {
-            Button("Delete", role: .destructive) {
+            Button(deleteIsPermanent ? "Delete Permanently" : "Move to Trash", role: .destructive) {
                 if let node = pendingDelete {
                     Task { await model.deleteNode(node) }
                 }
@@ -1041,11 +1050,28 @@ struct BrowseView: View {
                 pendingDelete = nil
             }
         } message: {
-            Text(
-                pendingDelete?.kind == .directory
-                    ? "The folder and everything in it are deleted from the vault in the bucket."
-                    : "The file is deleted from the vault in the bucket."
-            )
+            if deleteIsPermanent {
+                Text(
+                    (pendingDelete.map { "“\($0.cleartextName)” " } ?? "")
+                        + (pendingDelete?.kind == .directory
+                            ? "and everything in it will be deleted from the vault in the bucket. This can't be undone."
+                            : "will be deleted from the vault in the bucket. This can't be undone.")
+                )
+            } else {
+                Text("It's moved to “\(VaultSession.trashFolderName)” in this vault, the same folder CryptoMako on Mac uses. Nothing is deleted from the bucket. To restore it, move it out of that folder.")
+            }
+        }
+        .confirmationDialog(
+            "Empty \(VaultSession.trashFolderName)?",
+            isPresented: $showEmptyTrashConfirm,
+            titleVisibility: .visible
+        ) {
+            Button("Empty Trash", role: .destructive) {
+                Task { await model.emptyTrash() }
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Everything in “\(VaultSession.trashFolderName)” is deleted from the vault in the bucket. This can't be undone.")
         }
         .fileImporter(
             isPresented: $showFileImporter,
@@ -1106,6 +1132,41 @@ struct FolderPicker: UIViewControllerRepresentable {
 
         func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
             onPick(nil)
+        }
+    }
+}
+
+/// "Empty Trash" action, shown in the vault root (when the trash folder exists) and
+/// anywhere inside the trash.
+private struct TrashSection: View {
+    @EnvironmentObject private var model: VaultAppModel
+    @Binding var showEmptyTrashConfirm: Bool
+    @State private var visible = false
+
+    var body: some View {
+        Group {
+            if visible {
+                Section {
+                    Button(role: .destructive) {
+                        showEmptyTrashConfirm = true
+                    } label: {
+                        Label("Empty Trash", systemImage: "trash.slash")
+                    }
+                    .disabled(model.isBusy || model.backupActive)
+                } footer: {
+                    Text("Deleted items go to “\(VaultSession.trashFolderName)” at the top of the vault. Deleting them from there removes them from the bucket. The trash is never emptied automatically.")
+                }
+            }
+        }
+        .task(id: model.pathStack.map(\.dirId)) { await update() }
+        .onChange(of: model.nodes.map(\.itemId)) { _, _ in Task { await update() } }
+    }
+
+    private func update() async {
+        if model.pathStack.isEmpty {
+            visible = model.nodes.contains { $0.kind == .directory && $0.cleartextName == VaultSession.trashFolderName }
+        } else {
+            visible = model.pathStack.first?.name == VaultSession.trashFolderName
         }
     }
 }
