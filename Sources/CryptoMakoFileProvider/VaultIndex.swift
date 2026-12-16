@@ -27,6 +27,10 @@ actor VaultIndex {
 
     init(domainIdentifier: String) {
         self.domainIdentifier = domainIdentifier
+        changes = ChangeEngine(store: ChangeTrackingStore(
+            directory: AppIdentifiers.fileProviderChangesDirectory,
+            domain: domainIdentifier
+        ))
     }
 
     func session() async throws -> VaultSession {
@@ -49,40 +53,51 @@ actor VaultIndex {
     func invalidate() {
         cachedSession = nil
         index = nil
+        identity = nil
     }
 
 
     // MARK: Change tracking (for enumerateChanges)
 
-    /// Identifiers the system last saw per enumerated directory.
-    private var snapshots: [String: Set<String>] = [:]
-    /// Identifiers retired by renames/moves (encrypted names are part of file ids).
+    /// Persisted per-domain snapshots + anchor state (survives extension relaunches).
+    nonisolated let changes: ChangeEngine
+    /// Identifiers retired by renames/moves done here (encrypted names are part of file ids).
     private var retired: Set<String> = []
+    private var vaultID: String?
+    private var identity: (value: String, at: Date)?
 
     func retire(_ identifier: String) {
         retired.insert(identifier)
     }
 
-    /// Records what a full enumeration returned for dirId.
-    func recordSnapshot(dirId: String, identifiers: Set<String>) {
-        snapshots[dirId] = identifiers
-        retired.subtract(identifiers)
+    func takeRetired() -> Set<String> {
+        defer { retired.removeAll() }
+        return retired
     }
 
-    /// Records a fresh listing and returns identifiers to report as deleted:
-    /// whatever disappeared from this directory plus retired ids.
-    func takeDeletions(dirId: String, current: Set<String>) -> [String] {
-        let previous = snapshots[dirId] ?? []
-        snapshots[dirId] = current
-        var gone = previous.subtracting(current)
-        gone.formUnion(retired.subtracting(current))
-        retired.removeAll()
-        return Array(gone)
+    /// Session plus what the sync anchor is made of: the vault identity (re-read from
+    /// S3 at most every 15 s, always when fresh is true) and the app's unlock epoch.
+    /// A replaced vault drops the cached session (its masterkey is gone).
+    func tracking(fresh: Bool) async throws -> (session: VaultSession, identity: String, epoch: Int) {
+        var unlocked = try await session()
+        if fresh || identity == nil || Date().timeIntervalSince(identity!.at) > 15 {
+            let current = try await unlocked.identityFingerprint()
+            if let previous = identity?.value, previous != current {
+                log.info("vault at this location was replaced; dropping session")
+                invalidate()
+                unlocked = try await session()
+            }
+            identity = (current, Date())
+        }
+        let epoch = vaultID.map { AppUnlockMarker.epoch(vaultID: $0) } ?? 0
+        return (unlocked, identity!.value, epoch)
     }
 
-    /// Directories the system has enumerated in this process (re-checked by the working set).
-    func trackedDirectories(limit: Int = 64) -> [String] {
-        Array(snapshots.keys.prefix(limit))
+    /// For currentSyncAnchor: no network, nil before the first enumeration.
+    func cachedAnchor() -> SyncAnchorToken? {
+        guard let identity else { return nil }
+        let epoch = vaultID.map { AppUnlockMarker.epoch(vaultID: $0) } ?? 0
+        return changes.currentAnchor(identity: identity.value, epoch: epoch)
     }
 
     func children(of dirId: String) async throws -> [VaultNode] {
@@ -110,7 +125,7 @@ actor VaultIndex {
     /// Which vault (settings + Keychain accounts) this domain serves. Fails closed when
     /// `vaults.json` exists but no vault claims the domain, so a stale domain can
     /// never open another vault with the wrong credentials.
-    private func resolveVault() throws -> (settings: VaultSettings, passwordAccount: String, secretKeyAccount: String) {
+    private func resolveVault() throws -> (id: String, settings: VaultSettings, passwordAccount: String, secretKeyAccount: String) {
         switch VaultProfilesStore.resolve(domainIdentifier: domainIdentifier) {
         case .profile(let profile):
             // "Keep in Files after CryptoMako closes" off: only while the app has this
@@ -119,13 +134,13 @@ actor VaultIndex {
                 log.info("vault requires an unlock in the app first")
                 throw NSFileProviderError(.notAuthenticated)
             }
-            return (profile.settings, profile.passwordAccount, profile.secretKeyAccount)
+            return (profile.id, profile.settings, profile.passwordAccount, profile.secretKeyAccount)
         case .legacyUnmigrated:
             guard let settings = VaultSettings.load() else {
                 log.error("no settings at \(VaultSettings.cliConfigURL.path, privacy: .public)")
                 throw NSFileProviderError(.notAuthenticated)
             }
-            return (settings, AppIdentifiers.passwordAccount, AppIdentifiers.secretKeyAccount)
+            return ("legacy", settings, AppIdentifiers.passwordAccount, AppIdentifiers.secretKeyAccount)
         case .orphan:
             log.error("no vault claims domain \(self.domainIdentifier, privacy: .public)")
             throw NSFileProviderError(.notAuthenticated)
@@ -148,6 +163,7 @@ actor VaultIndex {
 
     private func unlock() async throws -> VaultSession {
         let vault = try resolveVault()
+        vaultID = vault.id
         let settings = vault.settings
         let password = try vaultPassword(account: vault.passwordAccount)
 

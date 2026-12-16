@@ -21,6 +21,18 @@ public enum AppUnlockMarker {
         var all = d.dictionary(forKey: key) as? [String: Int] ?? [:]
         all[vaultID] = bootTime
         d.set(all, forKey: key)
+        var epochs = d.dictionary(forKey: epochKey) as? [String: Int] ?? [:]
+        epochs[vaultID, default: 0] += 1
+        d.set(epochs, forKey: epochKey)
+    }
+
+    private static let epochKey = "appUnlockEpochs"
+
+    /// Increments on every unlock in the app. Part of the File Provider sync anchor, so
+    /// anchors handed out before an unlock expire and Files re-enumerates.
+    public static func epoch(vaultID: String, store: UserDefaults? = nil) -> Int {
+        guard let d = store ?? defaults else { return 0 }
+        return (d.dictionary(forKey: epochKey) as? [String: Int])?[vaultID] ?? 0
     }
 
     public static func clear(vaultID: String, store: UserDefaults? = nil) {

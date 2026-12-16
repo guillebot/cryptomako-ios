@@ -118,4 +118,17 @@ final class ShareInboxSecurityTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: stale.path))
         _ = values
     }
+
+    func testUnlockEpochIncrementsOnEveryUnlock() throws {
+        let suite = "cm-epoch-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        XCTAssertEqual(AppUnlockMarker.epoch(vaultID: "v", store: defaults), 0)
+        AppUnlockMarker.markUnlocked(vaultID: "v", store: defaults)
+        AppUnlockMarker.markUnlocked(vaultID: "v", store: defaults)
+        AppUnlockMarker.clear(vaultID: "v", store: defaults)
+        AppUnlockMarker.markUnlocked(vaultID: "w", store: defaults)
+        XCTAssertEqual(AppUnlockMarker.epoch(vaultID: "v", store: defaults), 2, "lock doesn't reset it, so anchors never repeat")
+        XCTAssertEqual(AppUnlockMarker.epoch(vaultID: "w", store: defaults), 1)
+    }
 }

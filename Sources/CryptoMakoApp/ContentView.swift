@@ -22,9 +22,12 @@ struct ContentView: View {
                     }
                 }
         }
-        .onChange(of: scenePhase) { _, phase in
+        .onChange(of: scenePhase, initial: true) { _, phase in
             if phase == .active {
                 Task { await list.importSharedFiles() }
+                list.sceneBecameActive()
+            } else {
+                list.sceneLeftForeground()
             }
         }
     }
