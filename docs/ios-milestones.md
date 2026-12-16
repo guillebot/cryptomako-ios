@@ -1,6 +1,6 @@
 # CryptoMako iOS — milestones M0–M4
 
-> Historical record of the first milestones. For the current feature list see the [README](../README.md), and for changes per build see the [changelog](../CHANGELOG.md). Later builds added multiple vaults, rename/move and conflict copies in the Files app, padded long names, encrypted `dirid.c9r`, automatic pickup of changes from other devices, "Leave no traces when locked" and the vault Trash.
+> Historical record of the first milestones. For the current feature list see the [README](../README.md), and for changes per build see the [changelog](../CHANGELOG.md). Later builds added multiple vaults, rename/move and conflict copies in the Files app, padded long names, encrypted `dirid.c9r`, automatic pickup of changes from other devices, "Leave no traces when locked", the vault Trash, and Share Vault / Scan Vault QR (build 112).
 
 Sibling roadmap for [guillebot/cryptomako](https://github.com/guillebot/cryptomako) on iOS / iPadOS.
 
