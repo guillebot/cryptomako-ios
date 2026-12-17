@@ -2,7 +2,10 @@
 
 Source release: [CryptoMako iOS 1.0 (build 112)](https://github.com/guillebot/cryptomako-ios/releases/tag/v1.0-build112).
 
-## Unreleased (tests, no new build)
+## Unreleased (tests, security review, docs — no new build)
+- Security review (`docs/security-review-2026-12-17.md`): Trivy, Syft/Grype, OSV and NVD audit (0 dependency vulnerabilities across `Base32 0.9.0` and `cryptolib-swift 1.1.0`; all 13 NVD Cryptomator CVEs verified not applicable). Redacted S3 PUT retry log fields (`key`, `detail`) in `S3ObjectStore.swift` to `privacy: .private`.
+- Added `ProductionReadinessTests` (CVE-2026-32310 `kid` path-traversal / Hub-scheme regression, JWT HS256/384/512 and invalid-alg tests, name validation, creator/key-backup/config-loader/backup-state/metrics coverage), raising overall line coverage from 90.2% to 92.6% (`CryptoMakoShared` 83.0% → 88.6%, `CryptoMakoVault` 92.1% → 93.9%).
+- Docs: added iOS unified logging (`OSLog`) / Console.app instructions and linked the 2026-12-17 security review in `README.md`.
 - File Provider tests: the extension's sources now also build as a SwiftPM library (CryptoMakoFileProviderKit), so swift test drives the real FileProviderExtension, enumerators and VaultIndex on the Mac host with an injected session. New suite Tests/CryptoMakoFileProviderTests: item mapping, nested and large listings, padded / unicode / .c9s names, change tracking and anchor expiry, create / modify / rename / move / delete and Trash, collisions, conflict copies, linking on re-import, fail-closed on lock and S3 errors, the extension's unlock checks, Mac and stock Cryptomator fixtures served through Files, what iOS writes opening with the Mac's rules, and a MinIO round trip.
 - Fix: Files showed (and was told after a download) each file's ciphertext size; it now gets the cleartext size.
 - Fix: adding or re-importing a vault (Add Vault, Scan Vault QR, paste) is also refused when a vault at the same endpoint, bucket and prefix is already on the device but its Files domain isn't recorded yet. The existing check by vault id (jti) is unchanged and applies whether that vault is locked or not; nothing is saved and no Files location is touched.
