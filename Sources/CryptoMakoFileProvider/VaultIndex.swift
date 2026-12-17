@@ -8,7 +8,7 @@ import OSLog
 /// The extension has no console of its own; `log stream --predicate
 /// 'subsystem == "net.gschimmel.cryptomako.ios"'` is the only practical way to see
 /// why an unlock failed, since every failure has to surface as `notAuthenticated`.
-let log = Logger(subsystem: "net.gschimmel.cryptomako.ios", category: "fileprovider")
+let log = CMLog(category: "fileprovider")
 
 /// Opaque error code for `.public` log fields. Error *descriptions* may embed
 /// cleartext vault names/paths (e.g. `VaultError.alreadyExists`), so those are
@@ -106,7 +106,7 @@ actor VaultIndex {
         if fresh || identity == nil || now().timeIntervalSince(identity!.at) > 15 {
             let current = try await unlocked.identityFingerprint()
             if let previous = identity?.value, previous != current {
-                log.info("vault at this location was replaced; dropping session")
+                log.info?.info("vault at this location was replaced; dropping session")
                 invalidate()
                 unlocked = try await session()
             }
@@ -154,21 +154,21 @@ actor VaultIndex {
             // "Keep in Files after CryptoMako closes" off: only while the app has this
             // vault unlocked (since the device last started).
             if !profile.staysInFilesWhenAppCloses, !AppUnlockMarker.isUnlockedInApp(vaultID: profile.id, store: markerDefaults) {
-                log.info("vault requires an unlock in the app first")
+                log.info?.info("vault requires an unlock in the app first")
                 throw NSFileProviderError(.notAuthenticated)
             }
             return (profile.id, profile.settings, profile.passwordAccount, profile.secretKeyAccount)
         case .legacyUnmigrated:
             guard let settings = VaultSettings.load() else {
-                log.error("no settings at \(VaultSettings.cliConfigURL.path, privacy: .public)")
+                log.error?.error("no settings at \(VaultSettings.cliConfigURL.path, privacy: .private)")
                 throw NSFileProviderError(.notAuthenticated)
             }
             return ("legacy", settings, AppIdentifiers.passwordAccount, AppIdentifiers.secretKeyAccount)
         case .orphan:
-            log.error("no vault claims domain \(self.domainIdentifier, privacy: .public)")
+            log.error?.error("no vault claims domain \(self.domainIdentifier, privacy: .public)")
             throw NSFileProviderError(.notAuthenticated)
         case .unreadable:
-            log.error("vaults.json is unreadable; refusing to guess which vault this is")
+            log.error?.error("vaults.json is unreadable; refusing to guess which vault this is")
             throw NSFileProviderError(.notAuthenticated)
         }
     }
@@ -178,7 +178,7 @@ actor VaultIndex {
         guard let value = try? CredentialStore.readSharedOrLocal(account: account),
               !value.isEmpty
         else {
-            log.error("no vault password available")
+            log.error?.error("no vault password available")
             throw NSFileProviderError(.notAuthenticated)
         }
         return value
@@ -198,19 +198,19 @@ actor VaultIndex {
         // Product File Provider is remote-only. Local mode is for CLI/tests — mounting
         // a local vault would encourage CloudStorage materialization as if it were the vault.
         if settings.isLocal {
-            log.error("File Provider refuses Local storage mode (remote-only product)")
+            log.error?.error("File Provider refuses Local storage mode (remote-only product)")
             throw NSFileProviderError(.notAuthenticated)
         }
 
         guard settings.isComplete, let endpoint = URL(string: settings.endpoint) else {
-            log.error("settings incomplete for S3")
+            log.error?.error("settings incomplete for S3")
             throw NSFileProviderError(.notAuthenticated)
         }
         let secretKey: String
         do {
             secretKey = try CredentialStore.readSharedOrLocal(account: vault.secretKeyAccount)
         } catch {
-            log.error("no S3 secret key available")
+            log.error?.error("no S3 secret key available")
             throw NSFileProviderError(.notAuthenticated)
         }
         let netPrefs = AppPreferences.load()
@@ -238,7 +238,7 @@ actor VaultIndex {
         do {
             return try await VaultSession.unlock(location: location, passphrase: password, store: store)
         } catch {
-            log.error("S3 unlock failed: \(logErrorCode(error), privacy: .public) \(error.localizedDescription, privacy: .private)")
+            log.error?.error("S3 unlock failed: \(logErrorCode(error), privacy: .public) \(error.localizedDescription, privacy: .private)")
             throw NSFileProviderError(.notAuthenticated)
         }
     }

@@ -240,7 +240,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
             progress.completedUnitCount = progress.totalUnitCount
         }, onError: { error in
             // Fail closed: never report a local-only success.
-            log.error("createItem failed (no remote commit): \(logErrorCode(error), privacy: .public) \(error.localizedDescription, privacy: .private)")
+            log.error?.error("createItem failed (no remote commit): \(logErrorCode(error), privacy: .public) \(error.localizedDescription, privacy: .private)")
             completionHandler(nil, [], false, error)
         })
     }
@@ -254,14 +254,14 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
         request: NSFileProviderRequest,
         completionHandler: @escaping (NSFileProviderItem?, NSFileProviderItemFields, Bool, Error?) -> Void
     ) -> Progress {
-        log.info(
+        log.info?.info(
             "modifyItem name=\(item.filename, privacy: .private) fields=\(String(describing: changedFields), privacy: .public) parent=\(item.parentItemIdentifier.rawValue, privacy: .public)"
         )
         // Even without .allowsTrashing, some paths reparent to the system trash.
         // Never delete from the bucket here: move the item into "CryptoMako Trash" in
         // the vault (items already in the trash stay there).
         if changedFields.contains(.parentItemIdentifier), Self.isTrashIdentifier(item.parentItemIdentifier) {
-            log.info("trash via modifyItem name=\(item.filename, privacy: .private) id=\(item.itemIdentifier.rawValue, privacy: .public)")
+            log.info?.info("trash via modifyItem name=\(item.filename, privacy: .private) id=\(item.itemIdentifier.rawValue, privacy: .public)")
             return runLongDelete(label: "Moving \(item.filename) to CryptoMako Trash") { [index, domain] progress in
                 let session = try await index.session()
                 guard let parsed = ItemID.parse(item.itemIdentifier) else {
@@ -279,7 +279,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
                     : .file(node: moved, parentItemIdentifier: parent)
                 completionHandler(result.withIdentifier(item.itemIdentifier), [], false, nil)
             } onError: { error in
-                log.error("trash move failed: \(logErrorCode(error), privacy: .public) \(error.localizedDescription, privacy: .private)")
+                log.error?.error("trash move failed: \(logErrorCode(error), privacy: .public) \(error.localizedDescription, privacy: .private)")
                 completionHandler(nil, [], false, error)
             }
         }
@@ -379,7 +379,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
                         try await session.deleteFile(node: current)
                     } catch ObjectStoreError.preconditionFailed {
                         // The old one changed elsewhere: it stays as the other device's version.
-                        log.info("modifyItem kept the remotely changed original after rename+edit")
+                        log.info?.info("modifyItem kept the remotely changed original after rename+edit")
                     }
                 } else {
                     do {
@@ -396,7 +396,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
             }
             progress.completedUnitCount = progress.totalUnitCount
         }, onError: { error in
-            log.error("modifyItem failed (no remote commit): \(logErrorCode(error), privacy: .public) \(error.localizedDescription, privacy: .private)")
+            log.error?.error("modifyItem failed (no remote commit): \(logErrorCode(error), privacy: .public) \(error.localizedDescription, privacy: .private)")
             completionHandler(nil, [], false, error)
         })
     }
@@ -456,7 +456,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
     ) -> Progress {
         // Large vault folders (photo libraries) need a live Progress heartbeat or
         // Finder kills the provider with Error -36 before remote deletes finish.
-        log.info("deleteItem id=\(identifier.rawValue, privacy: .public)")
+        log.info?.info("deleteItem id=\(identifier.rawValue, privacy: .public)")
         return runLongDelete(label: "Deleting from CryptoMako vault") { [index] progress in
             let session = try await index.session()
             guard let parsed = ItemID.parse(identifier) else {
@@ -479,7 +479,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
             await index.invalidateListing()
             completionHandler(nil)
         } onError: { error in
-            log.error("deleteItem failed: \(logErrorCode(error), privacy: .public) \(error.localizedDescription, privacy: .private)")
+            log.error?.error("deleteItem failed: \(logErrorCode(error), privacy: .public) \(error.localizedDescription, privacy: .private)")
             completionHandler(error)
         }
     }
@@ -574,7 +574,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension {
             if let real = siblings.first(where: { $0.dirId == dirId }) {
                 return real
             }
-            log.error("resolveDirectory miss id=\(dirId, privacy: .public) parent=\(knownParent, privacy: .public)")
+            log.error?.error("resolveDirectory miss id=\(dirId, privacy: .public) parent=\(knownParent, privacy: .public)")
         }
         guard let info = try await index.directoryInfo(dirId: dirId, hintParent: knownParent) else {
             throw NSFileProviderError(.noSuchItem)

@@ -2,7 +2,8 @@
 
 Source release: [CryptoMako iOS 1.0 (build 112)](https://github.com/guillebot/cryptomako-ios/releases/tag/v1.0-build112).
 
-## Unreleased (tests, security review, docs — no new build)
+## Unreleased (logging controls, tests, security review, docs — no new build)
+- Logging controls (matches shared `docs/logging.md` contract): new `CryptoMakoLogging` module (`LogLevel`, `LogLevelGate`, `CMLog`, `LogRedaction`), `logLevel` (`off | error | warning | info | debug`, default `warning`) persisted in the shared App Group `app-preferences.json` with ~2 s live reload in the File Provider extension, **Settings → Logging** UI (**Write diagnostic logs** toggle, **Level** picker, **Export Logs…** via `OSLogStore`), and `LoggingTests`.
 - Security review (`docs/security-review-2026-12-17.md`): Trivy, Syft/Grype, OSV and NVD audit (0 dependency vulnerabilities across `Base32 0.9.0` and `cryptolib-swift 1.1.0`; all 13 NVD Cryptomator CVEs verified not applicable). Redacted S3 PUT retry log fields (`key`, `detail`) in `S3ObjectStore.swift` to `privacy: .private`.
 - Added `ProductionReadinessTests` (CVE-2026-32310 `kid` path-traversal / Hub-scheme regression, JWT HS256/384/512 and invalid-alg tests, name validation, creator/key-backup/config-loader/backup-state/metrics coverage), raising overall line coverage from 90.2% to 92.6% (`CryptoMakoShared` 83.0% → 88.6%, `CryptoMakoVault` 92.1% → 93.9%).
 - Docs: added iOS unified logging (`OSLog`) / Console.app instructions and linked the 2026-12-17 security review in `README.md`.

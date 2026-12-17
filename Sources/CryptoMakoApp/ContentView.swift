@@ -57,6 +57,7 @@ struct ContentView: View {
 struct VaultListView: View {
     @EnvironmentObject private var list: VaultListModel
     @State private var showAddVault = false
+    @State private var showSettings = false
     @State private var confirmStartOver = false
     @State private var confirmLockAll = false
 
@@ -150,13 +151,23 @@ struct VaultListView: View {
                 }
             }
             ToolbarItem(placement: .topBarTrailing) {
-                Button {
-                    showAddVault = true
-                } label: {
-                    Label("Add Vault", systemImage: "plus")
+                HStack(spacing: 16) {
+                    Button {
+                        showSettings = true
+                    } label: {
+                        Label("Settings", systemImage: "gearshape")
+                    }
+                    Button {
+                        showAddVault = true
+                    } label: {
+                        Label("Add Vault", systemImage: "plus")
+                    }
+                    .disabled(list.unreadableStore != nil)
                 }
-                .disabled(list.unreadableStore != nil)
             }
+        }
+        .sheet(isPresented: $showSettings) {
+            SettingsView()
         }
         .sheet(isPresented: $showAddVault) {
             AddVaultView()

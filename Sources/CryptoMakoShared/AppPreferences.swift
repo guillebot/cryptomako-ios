@@ -38,6 +38,9 @@ public struct AppPreferences: Codable, Equatable, Sendable {
     /// Concurrent Backup Sync puts for large files (memory-bound).
     public var syncLargePutConcurrency: Int
 
+    /// Shared diagnostic log level (prefs key `logLevel`, default `.warning`).
+    public var logLevel: LogLevel
+
     public init(
         proxyMode: ProxyMode = .system,
         proxyHost: String = "",
@@ -48,7 +51,8 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         syncUploadCapMbps: Double = 50,
         syncSmallPutConcurrency: Int = 96,
         syncMediumPutConcurrency: Int = 32,
-        syncLargePutConcurrency: Int = 4
+        syncLargePutConcurrency: Int = 4,
+        logLevel: LogLevel = .defaultLevel
     ) {
         self.proxyMode = proxyMode
         self.proxyHost = proxyHost
@@ -60,6 +64,7 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         self.syncSmallPutConcurrency = syncSmallPutConcurrency
         self.syncMediumPutConcurrency = syncMediumPutConcurrency
         self.syncLargePutConcurrency = syncLargePutConcurrency
+        self.logLevel = logLevel
     }
 
     public static let `default` = AppPreferences()
@@ -69,6 +74,7 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         case backupTransferMode
         case limitSyncUploadBandwidth, syncUploadCapMbps
         case syncSmallPutConcurrency, syncMediumPutConcurrency, syncLargePutConcurrency
+        case logLevel
     }
 
     public init(from decoder: Decoder) throws {
@@ -83,6 +89,11 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         syncSmallPutConcurrency = try c.decodeIfPresent(Int.self, forKey: .syncSmallPutConcurrency) ?? 96
         syncMediumPutConcurrency = try c.decodeIfPresent(Int.self, forKey: .syncMediumPutConcurrency) ?? 32
         syncLargePutConcurrency = try c.decodeIfPresent(Int.self, forKey: .syncLargePutConcurrency) ?? 4
+        if let raw = try? c.decodeIfPresent(String.self, forKey: .logLevel) {
+            logLevel = LogLevel(prefsValue: raw) ?? .defaultLevel
+        } else {
+            logLevel = .defaultLevel
+        }
     }
 
     /// Clamp worker knobs to safe ranges (fail-closed: never zero / never unbounded).
@@ -128,6 +139,7 @@ public struct AppPreferences: Codable, Equatable, Sendable {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         try encoder.encode(copy).write(to: url, options: .atomic)
+        LogLevelGate.shared.invalidate()
     }
 
     /// Bytes/sec target for Sync pacing, or `nil` when unlimited.

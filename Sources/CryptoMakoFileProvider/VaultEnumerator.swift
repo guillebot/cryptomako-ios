@@ -55,11 +55,11 @@ final class VaultEnumerator: NSObject, NSFileProviderEnumerator {
                     dirId: dirId, identity: tracking.identity, epoch: tracking.epoch,
                     lister: { [index] in try await index.children(of: $0) }
                 )
-                log.info("enumerate dirId=\(self.dirId, privacy: .public) count=\(nodes.count)")
+                log.info?.info("enumerate dirId=\(self.dirId, privacy: .public) count=\(nodes.count)")
                 observer.didEnumerate(VaultListingItems.items(nodes: nodes, dirId: dirId, containerIdentifier: containerIdentifier))
                 observer.finishEnumerating(upTo: nil)
             } catch {
-                log.error("enumerate failed dirId=\(self.dirId, privacy: .public): \(logErrorCode(error), privacy: .public) \(error.localizedDescription, privacy: .private)")
+                log.error?.error("enumerate failed dirId=\(self.dirId, privacy: .public): \(logErrorCode(error), privacy: .public) \(error.localizedDescription, privacy: .private)")
                 observer.finishEnumeratingWithError(error)
             }
         }
@@ -80,7 +80,7 @@ final class VaultEnumerator: NSObject, NSFileProviderEnumerator {
                 )
                 switch result {
                 case .expired(let reason):
-                    log.info("enumerateChanges dirId=\(self.dirId, privacy: .public): anchor expired (\(reason, privacy: .public))")
+                    log.info?.info("enumerateChanges dirId=\(self.dirId, privacy: .public): anchor expired (\(reason, privacy: .public))")
                     observer.finishEnumeratingWithError(NSFileProviderError(.syncAnchorExpired))
                 case .changes(let nodes, let deletedIds, let next):
                     let updated = VaultListingItems.items(nodes: nodes, dirId: dirId, containerIdentifier: containerIdentifier)
@@ -93,7 +93,7 @@ final class VaultEnumerator: NSObject, NSFileProviderEnumerator {
                     observer.finishEnumeratingChanges(upTo: NSFileProviderSyncAnchor(next.data), moreComing: false)
                 }
             } catch {
-                log.error(
+                log.error?.error(
                     "enumerateChanges failed dirId=\(self.dirId, privacy: .public): \(logErrorCode(error), privacy: .public) \(error.localizedDescription, privacy: .private)"
                 )
                 observer.finishEnumeratingWithError(error)
@@ -136,7 +136,7 @@ final class WorkingSetEnumerator: NSObject, NSFileProviderEnumerator {
                 observer.didEnumerate(await items(for: nodes))
                 observer.finishEnumerating(upTo: nil)
             } catch {
-                log.error("working set enumerate failed: \(logErrorCode(error), privacy: .public)")
+                log.error?.error("working set enumerate failed: \(logErrorCode(error), privacy: .public)")
                 observer.finishEnumeratingWithError(error)
             }
         }
@@ -153,7 +153,7 @@ final class WorkingSetEnumerator: NSObject, NSFileProviderEnumerator {
                 )
                 switch result {
                 case .expired(let reason):
-                    log.info("working set: anchor expired (\(reason, privacy: .public))")
+                    log.info?.info("working set: anchor expired (\(reason, privacy: .public))")
                     observer.finishEnumeratingWithError(NSFileProviderError(.syncAnchorExpired))
                 case .changes(let nodes, let deletedIds, let next):
                     let updated = await items(for: nodes)
@@ -166,7 +166,7 @@ final class WorkingSetEnumerator: NSObject, NSFileProviderEnumerator {
                     observer.finishEnumeratingChanges(upTo: NSFileProviderSyncAnchor(next.data), moreComing: false)
                 }
             } catch {
-                log.error("working set changes failed: \(logErrorCode(error), privacy: .public)")
+                log.error?.error("working set changes failed: \(logErrorCode(error), privacy: .public)")
                 observer.finishEnumeratingWithError(error)
             }
         }

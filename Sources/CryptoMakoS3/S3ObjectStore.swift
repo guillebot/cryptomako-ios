@@ -1,4 +1,5 @@
 import CryptoKit
+import CryptoMakoLogging
 import Foundation
 #if canImport(Darwin)
 import Darwin
@@ -273,7 +274,7 @@ public final class S3ObjectStore: ObjectStore, @unchecked Sendable {
     }
 
     #if canImport(OSLog)
-    private static let putLog = Logger(subsystem: "net.gschimmel.cryptomako.ios", category: "s3-put")
+    private static let putLog = CMLog(category: "s3-put")
     #endif
 
     /// Runs one PUT attempt at a time. Retries transient network drops and HTTP 5xx with
@@ -289,7 +290,7 @@ public final class S3ObjectStore: ObjectStore, @unchecked Sendable {
                 try await attemptOnce()
                 #if canImport(OSLog)
                 if attempt > 1 {
-                    Self.putLog.info("S3 PUT succeeded after retry key=\(key, privacy: .private) attempts=\(attempt)")
+                    Self.putLog.info?.info("S3 PUT succeeded after retry key=\(key, privacy: .private) attempts=\(attempt)")
                 }
                 #endif
                 return
@@ -325,7 +326,7 @@ public final class S3ObjectStore: ObjectStore, @unchecked Sendable {
                 }
                 let delay = putRetry.backoff(afterAttempt: attempt)
                 #if canImport(OSLog)
-                Self.putLog.warning(
+                Self.putLog.warning?.warning(
                     "S3 PUT transient failure key=\(key, privacy: .private) attempt=\(attempt)/\(self.putRetry.maxAttempts) error=\(detail, privacy: .private) backoffMs=\(Int(delay * 1000))"
                 )
                 #endif

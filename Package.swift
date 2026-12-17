@@ -17,8 +17,9 @@ let package = Package(
         .package(url: "https://github.com/cryptomator/cryptolib-swift.git", .upToNextMinor(from: "1.1.0")),
     ],
     targets: [
-        .target(name: "CryptoMakoS3"),
-        .target(name: "CryptoMakoShared"),
+        .target(name: "CryptoMakoLogging"),
+        .target(name: "CryptoMakoS3", dependencies: ["CryptoMakoLogging"]),
+        .target(name: "CryptoMakoShared", dependencies: ["CryptoMakoLogging"]),
         .target(
             name: "CryptoMakoVault",
             dependencies: [
