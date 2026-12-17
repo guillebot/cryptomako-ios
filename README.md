@@ -142,12 +142,15 @@ See [Tests/README.md](Tests/README.md) for the test suites. The Simulator can't 
 2. Plug in the iPhone or iPad, select your team, and Run.
 3. Unlock a vault on HTTPS S3, then check Files → Browse for "CryptoMako - &lt;vault name&gt;".
 
-## Debug logs
+## Logging
 
-CryptoMako for iOS has no in-app debug toggle. It logs through Apple unified logging (`OSLog`) under subsystem `net.gschimmel.cryptomako.ios` (categories `fileprovider` and `s3-put`). Cleartext file names, error details and S3 object keys are redacted (`privacy: .private`).
+CryptoMako for iOS follows the shared cross-platform logging contract (`docs/logging.md` in [guillebot/cryptomako](https://github.com/guillebot/cryptomako)). Open **Settings** (gear icon on the Vaults screen) → **Logging**:
 
-- **Live logs from an iPhone or iPad:** connect the device to a Mac, open **Console.app**, select the device in the sidebar, click **Start**, and filter by `subsystem:net.gschimmel.cryptomako.ios`. Turn on **Action → Include Info Messages** and **Action → Include Debug Messages** to see verbose output; closing Console stops streaming (there is nothing to unset on the device).
-- **Past logs:** capture a sysdiagnose on the device (hold Volume Up + Volume Down + Side button for ~1.5 s) and open it on a Mac with `log show --predicate 'subsystem == "net.gschimmel.cryptomako.ios"'`.
+- **Write diagnostic logs:** on/off switch (`off` writes nothing; turning on sets `warning`).
+- **Level:** `Errors`, `Warnings` (default), `Info`, or `Debug`, stored under prefs key `logLevel` (`off`, `error`, `warning`, `info`, `debug`) in `app-preferences.json` inside App Group `group.net.gschimmel.cryptomako.ios`. Both the app and the Files extension pick up changes within ~2 seconds without a restart.
+- **Export Logs…:** exports the last 24 hours of unified log entries from the app (`OSLogStore`, subsystem `net.gschimmel.cryptomako.ios`, mode `0600`). Private values remain redacted.
+- **Privacy:** cleartext file/folder names, paths, passwords, keys, JWTs, S3 secret keys, presigned URLs, and share strings are never logged as public text at any level.
+- **Files extension & live streaming:** connect the device to a Mac, open **Console.app**, select the device, and filter by `subsystem:net.gschimmel.cryptomako.ios` (enable **Action → Include Info Messages** / **Include Debug Messages**), or capture a sysdiagnose and run `log show --predicate 'subsystem == "net.gschimmel.cryptomako.ios"'`.
 
 ## Docs
 
