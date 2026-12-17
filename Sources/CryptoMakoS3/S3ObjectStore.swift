@@ -289,7 +289,7 @@ public final class S3ObjectStore: ObjectStore, @unchecked Sendable {
                 try await attemptOnce()
                 #if canImport(OSLog)
                 if attempt > 1 {
-                    Self.putLog.info("S3 PUT succeeded after retry key=\(key, privacy: .public) attempts=\(attempt)")
+                    Self.putLog.info("S3 PUT succeeded after retry key=\(key, privacy: .private) attempts=\(attempt)")
                 }
                 #endif
                 return
@@ -326,7 +326,7 @@ public final class S3ObjectStore: ObjectStore, @unchecked Sendable {
                 let delay = putRetry.backoff(afterAttempt: attempt)
                 #if canImport(OSLog)
                 Self.putLog.warning(
-                    "S3 PUT transient failure key=\(key, privacy: .public) attempt=\(attempt)/\(self.putRetry.maxAttempts) error=\(detail, privacy: .public) backoffMs=\(Int(delay * 1000))"
+                    "S3 PUT transient failure key=\(key, privacy: .private) attempt=\(attempt)/\(self.putRetry.maxAttempts) error=\(detail, privacy: .private) backoffMs=\(Int(delay * 1000))"
                 )
                 #endif
                 if delay > 0 {

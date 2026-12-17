@@ -142,11 +142,19 @@ See [Tests/README.md](Tests/README.md) for the test suites. The Simulator can't 
 2. Plug in the iPhone or iPad, select your team, and Run.
 3. Unlock a vault on HTTPS S3, then check Files → Browse for "CryptoMako - &lt;vault name&gt;".
 
+## Debug logs
+
+CryptoMako for iOS has no in-app debug toggle. It logs through Apple unified logging (`OSLog`) under subsystem `net.gschimmel.cryptomako.ios` (categories `fileprovider` and `s3-put`). Cleartext file names, error details and S3 object keys are redacted (`privacy: .private`).
+
+- **Live logs from an iPhone or iPad:** connect the device to a Mac, open **Console.app**, select the device in the sidebar, click **Start**, and filter by `subsystem:net.gschimmel.cryptomako.ios`. Turn on **Action → Include Info Messages** and **Action → Include Debug Messages** to see verbose output; closing Console stops streaming (there is nothing to unset on the device).
+- **Past logs:** capture a sysdiagnose on the device (hold Volume Up + Volume Down + Side button for ~1.5 s) and open it on a Mac with `log show --predicate 'subsystem == "net.gschimmel.cryptomako.ios"'`.
+
 ## Docs
 
 - [CHANGELOG.md](CHANGELOG.md)
 - [docs/ios-milestones.md](docs/ios-milestones.md): original milestones M0–M4
 - [docs/asc-checklist.md](docs/asc-checklist.md): App Store Connect / TestFlight history
+- [docs/security-review-2026-12-17.md](docs/security-review-2026-12-17.md): pre-production security review (Trivy, Grype, OSV, NVD CVE audit, code review)
 - [docs/security-review-2026-09-23.md](docs/security-review-2026-09-23.md): security review from the early builds
 
 ## License
